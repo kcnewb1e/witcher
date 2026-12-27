@@ -183,8 +183,92 @@ def _try_auto_decrypt_asset(enc: bytes, key_candidates: List[str]) -> Optional[T
     return None
 
 
+def _extract_vault_key_from_manifest_stream(zf: zipfile.ZipFile) -> List[bytes]:
+    """Stream-scan AndroidManifest.xml (handles anti-RE 50MB+ padded manifests) for vault_payload_key."""
+    import base64
+
+    keys: List[bytes] = []
+    seen = set()
+    needle_u16 = "vault_payload_key".encode("utf-16-le")
+    needle_asc = b"vault_payload_key"
+    max_scan = 80 * 1024 * 1024
+    try:
+        with zf.open("AndroidManifest.xml", "r") as mf:
+            tail = b""
+            total = 0
+            while total < max_scan:
+                chunk = mf.read(2 * 1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                buf = tail + chunk
+                for is_u16, ndl in ((True, needle_u16), (False, needle_asc)):
+                    idx = buf.find(ndl)
+                    if idx != -1:
+                        window = buf[max(0, idx - 256): idx + 2048]
+                        txt = window.decode("utf-16-le", "ignore") if is_u16 else window.decode("ascii", "ignore")
+                        for m in re.findall(r"[A-Za-z0-9+/=_-]{12,128}", txt):
+                            if "vault" in m.lower() or m.startswith("android"):
+                                continue
+                            try:
+                                kb = base64.b64decode(m, validate=False)
+                            except Exception:
+                                continue
+                            if len(kb) >= 8 and kb not in seen:
+                                seen.add(kb)
+                                keys.append(kb)
+                if keys:
+                    break
+                tail = buf[-4096:]
+    except Exception:
+        pass
+    return keys
+
+
+def _try_decrypt_crlx_svlt(enc: bytes, zf: zipfile.ZipFile) -> Optional[Tuple[bytes, str]]:
+    """Decrypt double-layer CRLX v1 -> SVLT v2 repeating-XOR vault containers using manifest vault_payload_key."""
+    import hashlib
+
+    if len(enc) < 16 or enc[:4] not in (b"CRLX", b"SVLT"):
+        return None
+    keys = _extract_vault_key_from_manifest_stream(zf)
+    if not keys:
+        return None
+
+    def _apply(buf: bytes, key: bytes) -> Optional[bytes]:
+        if buf[:4] == b"CRLX":
+            if len(buf) < 8 or buf[4] != 1:
+                return None
+            iv1_len = buf[5]
+            if not (8 <= iv1_len < 65) or 6 + iv1_len >= len(buf):
+                return None
+            iv1 = buf[6:6 + iv1_len]
+            k1 = hashlib.sha256(key + b"|crlx-v1").digest()
+            rest = buf[6 + iv1_len:]
+            s1 = bytes(rest[i] ^ k1[i % len(k1)] ^ iv1[i % len(iv1)] for i in range(len(rest)))
+        else:
+            s1 = buf
+        if len(s1) < 8 or s1[:4] != b"SVLT" or s1[4] != 2:
+            return None
+        iv2_len = s1[5]
+        if not (8 <= iv2_len < 65) or 6 + iv2_len >= len(s1):
+            return None
+        iv2 = s1[6:6 + iv2_len]
+        rest2 = s1[6 + iv2_len:]
+        return bytes(rest2[i] ^ key[i % len(key)] ^ iv2[i % len(iv2)] for i in range(len(rest2)))
+
+    head = enc[:256]
+    for kb in keys:
+        test = _apply(head, kb)
+        if test and test[:4] == b"PK\x03\x04":
+            full = _apply(enc, kb)
+            if full:
+                return full, "CRLX v1 -> SVLT v2 XOR vault (manifest vault_payload_key)"
+    return None
+
+
 def _summarize_decrypted_stage2(stage2_raw: bytes, method_desc: str, source_entry: str) -> Dict[str, Any]:
-    """Extract high-signal IOCs, config, native libs, and phishing lures from a decrypted stage-2 APK."""
+    """Extract high-signal IOCs, config, native libs, and phishing lures from a decrypted stage-2 APK or Vault ZIP."""
     out: Dict[str, Any] = {
         "urls": [],
         "ips": [],
@@ -202,69 +286,101 @@ def _summarize_decrypted_stage2(stage2_raw: bytes, method_desc: str, source_entr
         with zipfile.ZipFile(io.BytesIO(stage2_raw), "r") as z2:
             infos = z2.infolist()[:_MAX_ZIP_ENTRIES]
             out["entry_count"] = len(infos)
-            dex_infos = [i for i in infos if i.filename.endswith(".dex")]
-            out["dex_count"] = len(dex_infos)
-            out["native_libs"] = [i.filename for i in infos if i.filename.endswith(".so")][:15]
+            # If this is a Vault ZIP wrapping payload/*.apk, inspect the nested APK too
+            nested_apks = [i for i in infos if i.filename.lower().endswith(".apk") and i.file_size <= 25 * 1024 * 1024]
+            extra_cfg_parts: List[str] = []
+            for cfg_name in ("vault-config.json", "assets/config.json"):
+                if any(i.filename == cfg_name for i in infos):
+                    try:
+                        extra_cfg_parts.append(f"[{cfg_name}]\n" + z2.read(cfg_name).decode("utf-8", errors="replace")[:1000])
+                    except Exception:
+                        pass
+            if extra_cfg_parts:
+                out["config_json"] = "\n".join(extra_cfg_parts)[:1600]
             out["phishing_assets"] = [
                 i.filename for i in infos
-                if i.filename.startswith("assets/") and any(k in i.filename.lower() for k in ("card", "upi", "pay", "gpay", "paytm", "phonepe", "bank", "login", "kyc", "otp"))
+                if any(k in i.filename.lower() for k in ("card", "upi", "pay", "gpay", "paytm", "phonepe", "bank", "login", "kyc", "otp", "google_play", "upgrade-template"))
             ][:20]
-            if any(i.filename == "assets/config.json" for i in infos):
+
+            target_zips: List[Tuple[str, zipfile.ZipFile]] = [("vault", z2)]
+            nested_handles: List[zipfile.ZipFile] = []
+            for na in nested_apks[:1]:
                 try:
-                    out["config_json"] = z2.read("assets/config.json").decode("utf-8", errors="replace")[:1500]
-                except Exception:
-                    pass
-            certs = [i.filename for i in infos if i.filename.upper().startswith("META-INF/") and i.filename.upper().endswith((".RSA", ".DSA", ".EC"))]
-            if certs:
-                try:
-                    ci = _parse_pkcs7_cert(z2.read(certs[0]), certs[0])
-                    out["cert_subject"] = str(ci.get("subject") or "")
+                    nbytes = z2.read(na.filename)
+                    nz = zipfile.ZipFile(io.BytesIO(nbytes), "r")
+                    nested_handles.append(nz)
+                    target_zips.append((na.filename, nz))
+                    if not out["config_json"]:
+                        if any(i.filename == "assets/config.json" for i in nz.infolist()):
+                            out["config_json"] = nz.read("assets/config.json").decode("utf-8", errors="replace")[:1500]
                 except Exception:
                     pass
 
             seen_u = set()
             seen_ip = set()
-            for di in dex_infos[:6]:
-                if di.file_size > 16 * 1024 * 1024:
-                    continue
-                try:
-                    d_raw = z2.read(di.filename)
-                except Exception:
-                    continue
-                for um in _URL_RE.findall(d_raw):
-                    u = um.decode("ascii", errors="ignore").rstrip(".,);\"'")
-                    if "%s" in u:
-                        continue
-                    if u not in seen_u and not any(b in u.lower() for b in _BENIGN_URL_HOSTS):
-                        seen_u.add(u)
-                        out["urls"].append(u)
-                for im in _IP_SCAN_RE.findall(d_raw):
-                    ip = im.decode("ascii", errors="ignore")
-                    if ip.startswith(("0.", "127.", "10.", "192.168.", "255.", "1.0.", "2.0.", "3.0.", "4.0.", "5.0.", "1.1.", "8.8.")):
-                        continue
-                    if ip not in seen_ip:
-                        seen_ip.add(ip)
-                        out["ips"].append(ip)
+            try:
+                for label, zcur in target_zips:
+                    zinfos = zcur.infolist()[:_MAX_ZIP_ENTRIES]
+                    dex_infos = [i for i in zinfos if i.filename.endswith(".dex")]
+                    out["dex_count"] += len(dex_infos)
+                    for i in zinfos:
+                        if i.filename.endswith(".so") and i.filename not in out["native_libs"]:
+                            out["native_libs"].append(i.filename)
+                    if not out["cert_subject"]:
+                        certs = [i.filename for i in zinfos if i.filename.upper().startswith("META-INF/") and i.filename.upper().endswith((".RSA", ".DSA", ".EC"))]
+                        if certs:
+                            try:
+                                ci = _parse_pkcs7_cert(zcur.read(certs[0]), certs[0])
+                                out["cert_subject"] = str(ci.get("subject") or "")
+                            except Exception:
+                                pass
+                    for di in dex_infos[:6]:
+                        if di.file_size > 16 * 1024 * 1024:
+                            continue
+                        try:
+                            d_raw = zcur.read(di.filename)
+                        except Exception:
+                            continue
+                        for um in _URL_RE.findall(d_raw):
+                            u = um.decode("ascii", errors="ignore").rstrip(".,);\"'")
+                            if "%s" in u or u.startswith("http://localhost"):
+                                continue
+                            if u not in seen_u and not any(b in u.lower() for b in _BENIGN_URL_HOSTS):
+                                seen_u.add(u)
+                                out["urls"].append(u)
+                        for im in _IP_SCAN_RE.findall(d_raw):
+                            ip = im.decode("ascii", errors="ignore")
+                            if ip.startswith(("0.", "127.", "10.", "192.168.", "255.", "1.0.", "2.0.", "3.0.", "4.0.", "5.0.", "1.1.", "8.8.")):
+                                continue
+                            if ip not in seen_ip:
+                                seen_ip.add(ip)
+                                out["ips"].append(ip)
+            finally:
+                for nh in nested_handles:
+                    try:
+                        nh.close()
+                    except Exception:
+                        pass
     except Exception:
         return out
 
     lines = [
         f"Source Asset: {source_entry} ({len(stage2_raw):,} B)",
         f"Decrypt Method: {method_desc}",
-        f"Stage-2 APK: {out['entry_count']} entries, {out['dex_count']} DEX files",
+        f"Stage-2 Archive/APK: {out['entry_count']} entries, {out['dex_count']} DEX files",
     ]
     if out["cert_subject"]:
         lines.append(f"Signing Cert: {out['cert_subject']}")
     if out["native_libs"]:
-        lines.append("Native Libs: " + ", ".join(out["native_libs"]))
+        lines.append("Native Libs: " + ", ".join(out["native_libs"][:10]))
     if out["urls"]:
         lines.append("Stage-2 C2 / URLs:\n  - " + "\n  - ".join(out["urls"][:15]))
     if out["ips"]:
         lines.append("Stage-2 IPs:\n  - " + "\n  - ".join(out["ips"][:15]))
     if out["phishing_assets"]:
-        lines.append("Phishing / Payment Assets: " + ", ".join(out["phishing_assets"][:12]))
+        lines.append("Phishing / Lure Assets: " + ", ".join(out["phishing_assets"][:12]))
     if out["config_json"]:
-        lines.append("\nassets/config.json:\n" + out["config_json"][:900])
+        lines.append("\nConfig:\n" + out["config_json"][:1100])
     out["summary_text"] = "\n".join(lines)
     return out
 
@@ -465,20 +581,26 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
             except Exception:
                 pass
 
-        # 2. AndroidManifest.xml (binary AXML string & permission extraction)
+        # 2. AndroidManifest.xml (binary AXML string & permission extraction, bomb-guarded to 1MB)
         if has_manifest:
             try:
-                m_raw = zf.read("AndroidManifest.xml")
+                m_info = zf.getinfo("AndroidManifest.xml")
+                with zf.open("AndroidManifest.xml", "r") as mf:
+                    m_raw = mf.read(1024 * 1024)
                 _, manifest_perms = _extract_manifest_strings(m_raw)
                 sections.append(
                     ArtifactSectionInfo(
                         name="AndroidManifest.xml",
-                        offset=0,
-                        size=len(m_raw),
+                        offset=m_info.header_offset,
+                        size=m_info.file_size,
                         entropy=_bytes_entropy(m_raw[:65536]),
-                        flags=["AXML"],
-                        suspicious=False,
-                        note=f"Parsed {len(manifest_perms)} dangerous permission(s)",
+                        flags=["AXML", "BOMB"] if m_info.file_size > 10 * 1024 * 1024 else ["AXML"],
+                        suspicious=(m_info.file_size > 10 * 1024 * 1024),
+                        note=(
+                            f"Anti-RE padded AXML ({m_info.file_size:,} B), {len(manifest_perms)} dangerous permission(s)"
+                            if m_info.file_size > 10 * 1024 * 1024
+                            else f"Parsed {len(manifest_perms)} dangerous permission(s)"
+                        ),
                     )
                 )
                 for perm in manifest_perms:
@@ -633,13 +755,17 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
                             f"1-byte XOR 0x{kb:02x} ({k_name}) yields {x_head[:4].hex()} "
                             "(not valid ZIP/DEX; likely multi-byte AES/RC4 cipher)"
                         )
-                # Try generic AES-256 decryption using sample's own DEX key/salt candidates
+                # Try generic AES-256 OR CRLX/SVLT vault decryption
                 decrypted_summary: Optional[Dict[str, Any]] = None
                 decrypted_method = ""
-                if dex_key_candidates and a_info.file_size <= 25 * 1024 * 1024:
+                if a_info.file_size <= 25 * 1024 * 1024:
                     try:
                         full_enc = zf.read(a_info.filename)
-                        dec_res = _try_auto_decrypt_asset(full_enc, dex_key_candidates)
+                        dec_res = None
+                        if full_enc[:4] in (b"CRLX", b"SVLT"):
+                            dec_res = _try_decrypt_crlx_svlt(full_enc, zf)
+                        if dec_res is None and dex_key_candidates:
+                            dec_res = _try_auto_decrypt_asset(full_enc, dex_key_candidates)
                         if dec_res:
                             stage2_raw, decrypted_method = dec_res
                             decrypted_summary = _summarize_decrypted_stage2(stage2_raw, decrypted_method, a_info.filename)
