@@ -17,6 +17,7 @@ import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.analyzers.java_class_analyzer import analyze_java_class_bytes
+from backend.analyzers.jvm_clinit_decoder import extract_clinit_xor_string_tables
 from backend.engine.artifact_models import (
     ArtifactCapability,
     ArtifactDecodedLayer,
@@ -198,6 +199,40 @@ def analyze_jar_bytes(raw: bytes, filename: str = "sample.jar") -> Optional[Dict
             if "java/lang/processbuilder" in refs_low:
                 saw_process_builder = True
                 _add_cap("java_process_builder", "Spawns OS process via ProcessBuilder", "T1059", "execution", cls_name)
+            if "java/lang/invoke/methodhandles" in refs_low:
+                suspicious_classes.append(cls_name)
+                _add_cap("java_methodhandle_reflection", "Uses MethodHandles reflection to hide API calls (ProcessBuilder/URL/exec)", "T1027.007", "evasion", cls_name)
+
+            # Generic <clinit> byte[] XOR/MUL string-table decoder (zero hardcoded keys or multipliers)
+            clinit_tables = extract_clinit_xor_string_tables(cb)
+            for ct in clinit_tables:
+                suspicious_classes.append(cls_name)
+                _add_cap("jvm_clinit_xor_strings", f"Encrypted static byte[] string table in {cls_name} (key={ct['key_hex']}, mul={ct['mul']})", "T1140", "obfuscation", cls_name)
+                preview_lines = list(ct["urls"]) + ct["lines"][:40]
+                decoded_layers.append(
+                    ArtifactDecodedLayer(
+                        layer=f"JVM <clinit> XOR String Table ({cls_name.split('/')[-1]})",
+                        source_ref=f"key=0x{ct['key_hex']}, mul={ct['mul']}, len={ct['blob_len']}",
+                        output="\n".join(preview_lines)[:3600],
+                        encoding="jvm-clinit-xor",
+                        nested_depth=1,
+                    )
+                )
+                for u in ct["urls"]:
+                    if u not in all_urls:
+                        all_urls.insert(0, u)
+                    all_ips.extend(_extract_wildcard_ips(u))
+                joined_low = " ".join(ct["lines"]).lower()
+                if "ntfy.sh" in joined_low:
+                    _add_cap("ntfy_dead_drop_c2", "Uses ntfy.sh topic polling as C2 / dead-drop resolver", "T1102.001", "network", cls_name)
+                if "processbuilder" in joined_low or "runtime" in joined_low:
+                    _add_cap("java_reflection_exec", "Reflection-invoked OS command execution (ProcessBuilder/Runtime)", "T1059", "execution", cls_name)
+                if "fileoutputstream" in joined_low and (".exe" in joined_low or ".dll" in joined_low or "tmpdir" in joined_low):
+                    _add_cap("java_exe_dropper", "Drops executable payload to temp directory via FileOutputStream", "T1105", "network", cls_name)
+                for s_ln in ct["lines"]:
+                    if s_ln not in all_strings:
+                        all_strings.append(s_ln[:180])
+
             if b"SecurityHealthHost" in cb or b"Caches" in cb:
                 _add_cap("windows_cache_drop", "Drops payload under Windows Local\\Microsoft\\Windows\\Caches (masquerading)", "T1036.005", "evasion", cls_name)
             if b"curl" in cb and b"--max-time" in cb:
@@ -272,6 +307,20 @@ def analyze_jar_bytes(raw: bytes, filename: str = "sample.jar") -> Optional[Dict
         # Also inspect embedded scripts (e.g. .ps1, .sh, .bat) inside JAR
         for info in infos:
             low_n = info.filename.lower()
+            # Also detect generic nested JARs / archives (e.g. Fabric META-INF/jars/*.jar)
+            if low_n.endswith(".jar") and info.file_size <= 16 * 1024 * 1024:
+                nb = _read_bounded(zf, info, 16 * 1024 * 1024)
+                if nb:
+                    nres = analyze_jar_bytes(nb, info.filename)
+                    if nres:
+                        for nu in nres["urls"]:
+                            if nu not in all_urls:
+                                all_urls.append(nu)
+                        all_ips.extend(nres["ips"])
+                        for nc in nres["capabilities"]:
+                            _add_cap(nc.indicator, nc.capability, nc.mitre, nc.category, f"{info.filename}:{nc.source_ref}")
+                        decoded_layers.extend(nres["decoded_layers"][:2])
+
             if low_n.endswith((".ps1", ".sh", ".bat", ".cmd")) and info.file_size <= 256 * 1024:
                 sbytes = _read_bounded(zf, info, 256 * 1024)
                 if sbytes:

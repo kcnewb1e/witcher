@@ -75,3 +75,54 @@ def test_jar_analyzer_decrypts_java_random_xor_dat_config() -> None:
     assert "java_random_xor_evasion" in inds
     assert "java_runtime_exec" in inds
     assert any("Java Random XOR Config" in l.layer for l in res["decoded_layers"])
+
+
+def test_jvm_clinit_decoder_recovers_xor_mul_string_table() -> None:
+    from backend.analyzers.jvm_clinit_decoder import _reconstruct_obfuscated_strings, extract_clinit_xor_string_tables
+
+    rec = _reconstruct_obfuscated_strings(
+        "https\n://vo\nidrat\n.st\n/static/pn/x.exe\n\nMicrosoftEdgeUpdate.exe\nhttps://|\nntfy.sh/|\njava.lang.|ProcessBuilder"
+    )
+    assert "https://voidrat.st/static/pn/x.exe" in rec["urls"]
+    assert "https://voidrat" not in rec["urls"]
+    assert any("ntfy.sh" in u for u in rec["urls"])
+
+    # Build a synthetic .class with <clinit> byte[] K, B and ([B)[B decoder using mul=157
+    key = b"\xcf\x13\x50\x58"
+    plain = b"https\n://evil\n.example\n/stage.exe\njava.lang.|ProcessBuilder"
+    enc = bytes((plain[i] ^ key[i & 3] ^ (i * 157)) & 0xFF for i in range(len(plain)))
+
+    def emit_byte_array(data: bytes) -> bytes:
+        b = bytearray([0x11]) + struct.pack(">h", len(data)) + bytearray([0xBC, 8])  # sipush len; newarray byte
+        for idx, val in enumerate(data):
+            sval = val - 256 if val >= 128 else val
+            b.extend([0x59, 0x11])
+            b.extend(struct.pack(">h", idx))
+            b.extend([0x10, sval & 0xFF, 0x54])  # dup; sipush idx; bipush val; bastore
+        b.extend([0xB3, 0x00, 0x01])  # putstatic #1
+        return bytes(b)
+
+    clinit_code = emit_byte_array(key) + emit_byte_array(enc) + b"\xb1"
+    dec_code = bytes([0x11, 0x00, 157, 0x68, 0x82, 0xB0])  # sipush 157; imul; ixor; areturn
+
+    # Constant pool: Utf8 entries for <clinit>, ()V, Code, dec, ([B)[B
+    cp_strs = ["<clinit>", "()V", "Code", "dec", "([B)[B"]
+    cls = bytearray(b"\xca\xfe\xba\xbe\x00\x00\x00\x41")
+    cls.extend(struct.pack(">H", len(cp_strs) + 1))
+    for s in cp_strs:
+        sb = s.encode("utf-8")
+        cls.append(1)
+        cls.extend(struct.pack(">H", len(sb)))
+        cls.extend(sb)
+    # access, this, super, if_count=0, f_count=0, m_count=2
+    cls.extend(struct.pack(">HHHHHH", 0x0021, 0, 0, 0, 0, 2))
+    for n_idx, d_idx, cbytes in ((1, 2, clinit_code), (4, 5, dec_code)):
+        attr_body = struct.pack(">HHI", 0, 0, len(cbytes)) + cbytes + struct.pack(">HH", 0, 0)
+        cls.extend(struct.pack(">HHHH", 0x0008, n_idx, d_idx, 1))
+        cls.extend(struct.pack(">HI", 3, len(attr_body)) + attr_body)
+
+    tables = extract_clinit_xor_string_tables(bytes(cls))
+    assert len(tables) == 1
+    assert tables[0]["mul"] == 157
+    assert "https://evil.example/stage.exe" in tables[0]["urls"]
+
