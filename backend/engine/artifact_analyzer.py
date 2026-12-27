@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from backend.analyzers.aplib_lcg_hunter import hunt_aplib_lcg_blobs
+from backend.analyzers.apk_analyzer import analyze_apk_bytes
 from backend.analyzers.artifact_ai import enrich_artifact_with_ai, plan_unpack_strategies_with_ai
 from backend.analyzers.blob_analyzer import (
     bytes_entropy,
@@ -394,9 +395,14 @@ async def analyze_artifact_flow(
 
     pe_meta = analyze_pe_bytes(raw)
     elf_meta = analyze_elf_bytes(raw, filename) if pe_meta is None else None
+    apk_meta = analyze_apk_bytes(raw, filename) if (pe_meta is None and elf_meta is None and raw[:4] == b"PK\x03\x04") else None
     go_meta = (elf_meta.get("go_info") if elf_meta else None) or extract_go_metadata(raw)
     file_kind, ecosystem, file_magic = _detect_magic_and_ecosystem(raw, filename, pe_meta, elf_meta, go_meta)
-    is_binary_fmt = bool(pe_meta or elf_meta or ecosystem in ("macho", "archive", "pdf"))
+    if apk_meta:
+        file_kind = apk_meta["file_kind"]
+        ecosystem = apk_meta["ecosystem"]
+        file_magic = apk_meta["file_magic"]
+    is_binary_fmt = bool(pe_meta or elf_meta or apk_meta or ecosystem in ("macho", "archive", "pdf"))
 
     ascii_strings = _extract_binary_strings(raw) if is_binary_fmt else []
     raw_script_slice = "" if is_binary_fmt else raw[:512 * 1024].decode("utf-8", errors="ignore")
@@ -517,6 +523,20 @@ async def analyze_artifact_flow(
         if go_meta:
             for gsym in go_meta.get("symbols", [])[:15]:
                 functions.append(ArtifactFunctionInfo(name=gsym, display_name=gsym, offset="gopclntab"))
+    elif apk_meta:
+        sections = apk_meta["sections"]
+        imports = apk_meta["imports"]
+        capabilities.extend(apk_meta["capabilities"])
+        decoded_layers.extend(apk_meta["decoded_layers"])
+        signature_info = apk_meta["signature_info"]
+        arch = apk_meta["arch"]
+        compiler_or_runtime = apk_meta["compiler_or_runtime"]
+        entry_label = apk_meta["entry_label"]
+        entry_offset = apk_meta["entry_offset"]
+        header_meta = dict(apk_meta["header_meta"])
+        packed_flag = bool(apk_meta["blind_spots"] or apk_meta["packer_hints"])
+        # Inject decompressed DEX URLs/strings ahead of raw compressed bytes
+        ascii_strings = list(apk_meta.get("dex_strings") or []) + ascii_strings
     elif not is_binary_fmt:
         script_res = analyze_script_text(raw_script_slice, ecosystem)
         decoded_layers = script_res["decoded_layers"]
@@ -862,7 +882,7 @@ async def analyze_artifact_flow(
                 source_ref="filename_vs_signature",
             )
         )
-    if is_binary_fmt and not dotnet_meta and len(imports) == 0 and overall_entropy >= 7.2:
+    if is_binary_fmt and not dotnet_meta and not apk_meta and len(imports) == 0 and overall_entropy >= 7.2:
         d = 34
         risk_score += d
         risk_breakdown.append({"signal": "Zero static imports + very high entropy (crypter/loader)", "delta": d, "category": "packing"})
@@ -875,6 +895,29 @@ async def analyze_artifact_flow(
                 source_ref="headers",
             )
         )
+    if apk_meta:
+        apk_info = (apk_meta.get("header_meta") or {}).get("apk") or {}
+        if apk_meta.get("blind_spots"):
+            d = 26
+            risk_score += d
+            bs0 = apk_meta["blind_spots"][0]
+            risk_breakdown.append({"signal": f"Encrypted APK stage-2 asset ({bs0['entry']}, {bs0['pct_of_apk']}%)", "delta": d, "category": "packing"})
+        if (apk_meta.get("signature_info") or {}).get("masquerade_hint"):
+            d = 18
+            risk_score += d
+            risk_breakdown.append({"signal": "APK certificate brand masquerade (self-signed)", "delta": d, "category": "evasion"})
+        if int(apk_info.get("encrypted_flag_count") or 0) > 0:
+            d = 14
+            risk_score += d
+            risk_breakdown.append({"signal": f"APK anti-unzip decoy entries ({apk_info['encrypted_flag_count']} flag_bits&1)", "delta": d, "category": "evasion"})
+        if any(c.indicator in ("InMemoryDexClassLoader", "DexClassLoader") for c in capabilities):
+            d = 18
+            risk_score += d
+            risk_breakdown.append({"signal": "Dynamic DEX loading (InMemoryDexClassLoader / DexClassLoader)", "delta": d, "category": "dropper"})
+        if any(c.indicator == "PackageInstaller$Session" for c in capabilities):
+            d = 12
+            risk_score += d
+            risk_breakdown.append({"signal": "Session-based APK installer (PackageInstaller$Session)", "delta": d, "category": "dropper"})
     if embedded_carves and not dotnet_meta:
         d = 10
         risk_score += d
@@ -1063,6 +1106,7 @@ async def analyze_artifact_flow(
     )
     header_meta["pipeline_stages"] = [
         {"stage": "magic_headers", "status": "ran", "detail": ecosystem},
+        {"stage": "apk_dex", "status": ("alert" if (apk_meta and apk_meta.get("blind_spots")) else ("ran" if apk_meta else "skipped")), "detail": (f"dex={((apk_meta.get('header_meta') or {}).get('apk') or {}).get('dex_count', 0)}, enc_assets={len(apk_meta.get('blind_spots') or [])}, decoys={((apk_meta.get('header_meta') or {}).get('apk') or {}).get('encrypted_flag_count', 0)}" if apk_meta else "not APK")},
         {"stage": "packer_detector", "status": pk_status, "detail": pk_detail},
         {"stage": "vmp_triage", "status": ("alert" if vmp_analysis.get("vmenter_confirmed") else ("ran" if vmp_analysis.get("analyzed") else "skipped")), "detail": (f"vmenter={vmp_analysis.get('vmenter_confirmed')}, anti={len(vmp_analysis.get('anti_analysis_profile') or [])}" if vmp_analysis.get("analyzed") else "not packed")},
         {"stage": "dotnet_tilde", "status": "ran" if dotnet_meta else "skipped", "detail": (f"pinvokes={len(dotnet_meta.get('pinvoke_map') or [])}" if dotnet_meta else "not .NET")},
