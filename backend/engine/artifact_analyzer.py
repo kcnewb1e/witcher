@@ -183,6 +183,81 @@ def _extract_binary_strings(raw: bytes) -> List[str]:
     return out
 
 
+def _scan_embedded_templates_and_obf(
+    raw: bytes,
+    capabilities: List[ArtifactCapability],
+    decoded_layers: List[ArtifactDecodedLayer],
+    header_meta: Dict[str, Any],
+) -> None:
+    """Detect embedded exploit templates, miner configs, droppers, lures, and Go garble obfuscation."""
+    if len(raw) < 1024:
+        return
+    seen_ind = {c.indicator for c in capabilities}
+
+    def _add_cap(indicator: str, category: str, severity: str, description: str, mitre_id: str) -> None:
+        if indicator not in seen_ind:
+            seen_ind.add(indicator)
+            capabilities.append(
+                ArtifactCapability(
+                    capability=description,
+                    indicator=indicator,
+                    category=category,
+                    severity=severity,
+                    mitre_id=mitre_id,
+                )
+            )
+
+    findings: List[str] = []
+
+    # 1. Go garble obfuscation (zeroed buildinfo + intact JSON/XML tags)
+    if b"\xff Go buildinf:" in raw and b"\x07unknown\x00" in raw:
+        findings.append("Go buildinfo zeroed/unknown (garble-style obfuscation)")
+        header_meta["go_garble_suspected"] = True
+        _add_cap("garble_obfuscation", "evasion", "high", "Go binary shows stripped/zeroed .go.buildinfo consistent with garble obfuscation", "T1027.002")
+
+    # 2. XMRig cryptominer config.json template
+    if b'"randomx"' in raw and b'"donate-level"' in raw and b'"pools"' in raw:
+        findings.append("Embedded XMRig config.json template (${poolUrl}/${userWallet} injected at runtime)")
+        _add_cap("xmrig_config_template", "impact", "high", "Embedded XMRig RandomX cryptominer configuration template", "T1496")
+
+    # 3. TeamCity / JetBrains XStream Deserialization RCE template
+    if b"HSQLMetadataStorage_-SchemaMismatchException" in raw:
+        findings.append("TeamCity/JetBrains XStream deserialization RCE XML template (HSQLDB)")
+        _add_cap("teamcity_xstream_rce", "exploit", "critical", "Embedded JetBrains TeamCity XStream deserialization exploit payload", "T1190")
+
+    # 4. AWS EC2 DescribeInstances lateral-movement recon
+    if b"ec2DescribeInstancesResponse" in raw or (b'xml:"instancesSet>item"' in raw and b'xml:"privateIpAddress"' in raw):
+        findings.append("AWS EC2 DescribeInstances XML parser (cloud lateral-movement target discovery)")
+        _add_cap("aws_ec2_recon", "discovery", "high", "Parses AWS EC2 DescribeInstances XML to enumerate private/public IPs for lateral movement", "T1580")
+
+    # 5. ClickFix social-engineering lure
+    if b"function beacon(e)" in raw and b"b.gif?e=" in raw and b"copyText(" in raw:
+        findings.append("Embedded ClickFix HTML/JS phishing lure (clipboard command copy + /b.gif beacon)")
+        _add_cap("clickfix_lure", "initial-access", "high", "Embedded ClickFix clipboard-hijack lure with OS detection and beacon tracking", "T1204.004")
+
+    # 6. Cross-platform Node.js dropper template
+    if b"__BASE__" in raw and b"__FALLBACK__" in raw and b"child_process" in raw:
+        findings.append("Embedded Node.js cross-platform stage-2 dropper template (__BASE__/__FALLBACK__)")
+        _add_cap("nodejs_dropper_template", "execution", "high", "Cross-platform Node.js downloader/spawner template dropping runtime-supplied binary", "T1105")
+
+    # 7. Runtime-injected C2 schema summary (json struct tags intact even under garble)
+    if b'json:"msg_id"' in raw and b'json:"encrypt_public_key"' in raw:
+        findings.append("Runtime C2 protocol JSON schema: msg_id, msg_type, command_id, encrypt_public_key, server_time")
+        _add_cap("c2_json_protocol", "c2", "high", "Structured WebSocket/JSON C2 protocol schema (encrypted comms + tasking)", "T1071.001")
+
+    if findings:
+        header_meta["embedded_templates"] = findings
+        decoded_layers.append(
+            ArtifactDecodedLayer(
+                layer="Embedded Templates & Obfuscation Fingerprints",
+                source_ref="static_rodata_scan",
+                output="\n".join(f"- {f}" for f in findings),
+                encoding="utf-8",
+                nested_depth=1,
+            )
+        )
+
+
 def _merge_child_flow_into_parent(
     parent: ArtifactFlowRecord,
     child: ArtifactFlowRecord,
@@ -557,6 +632,10 @@ async def analyze_artifact_flow(
             entry_label = "HTTP Trigger ($_POST/$_GET)"
         if ecosystem == "python" and functions:
             entry_offset = functions[0].offset
+
+    # Generic scan for embedded exploit templates, miner configs, droppers, lures & garble
+    if is_binary_fmt:
+        _scan_embedded_templates_and_obf(raw, capabilities, decoded_layers, header_meta)
 
     # Always run safe blob checks & obfuscated string-table recovery on binaries / unknown files
     xor_hits = hunt_xor_strings(raw) if (is_binary_fmt or ecosystem == "unknown") else []
@@ -1437,6 +1516,7 @@ async def reunpack_artifact_case(
                     recovered_items.append((att.strategy, att.target, out_bytes, att.offset, att.key, att.entropy_before, att.entropy_after or 0.0))
 
     existing_shas = {c.sha256 for c in record.unpacked_children}
+    existing_shas.add(record.sha256)  # Never save a self-copy child identical to the parent artifact
     for idx, (method, target, child_bytes, offset_hex, key, ent_b, ent_a) in enumerate(recovered_items[:4], start=len(record.unpacked_children) + 1):
         csha = hashlib.sha256(child_bytes).hexdigest()
         if csha in existing_shas:

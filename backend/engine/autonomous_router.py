@@ -39,7 +39,13 @@ async def run_autonomous_enrichment(
         else:
             log.append("auto_unpack=handled_by_apk_analyzer")
     elif eco in ("pe", "dotnet", "elf", "go-binary", "macho", "archive", "unknown"):
-        if record.packed_suspect or (record.network_blind_spot or {}).get("active") or len(record.unpacked_children) == 0:
+        already_decrypted = any(
+            ch.method != "slice_raw" and float(ch.entropy_after or 0.0) < 7.5
+            for ch in (record.unpacked_children or [])
+        )
+        if already_decrypted:
+            log.append(f"auto_unpack=already_decrypted(children={len(record.unpacked_children)})")
+        elif record.packed_suspect or (record.network_blind_spot or {}).get("active") or len(record.unpacked_children) == 0:
             if len(raw) <= 25 * 1024 * 1024 and not record.known_good_lib:
                 should_unpack = True
                 unpack_reason = "packed_or_blind_spot" if record.packed_suspect else "default_carve"

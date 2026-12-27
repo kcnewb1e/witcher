@@ -46,3 +46,35 @@ def test_run_auto_unpack_carves_embedded_base64_jar() -> None:
     assert "base64_zip_carve" in strategies
     assert "base64_zip_member" in strategies
     assert any(a.strategy == "base64_zip_carve" and a.status == "success" for a in attempts)
+
+
+def test_scan_embedded_templates_and_obf_detects_key_modules() -> None:
+    from backend.engine.artifact_analyzer import _scan_embedded_templates_and_obf
+
+    synthetic = (
+        b"\xff Go buildinf:\x08\x02\x07unknown\x00"
+        b' {"randomx":{},"donate-level":0,"pools":[]} '
+        b"HSQLMetadataStorage_-SchemaMismatchException "
+        b"ec2DescribeInstancesResponse "
+        b'function beacon(e){"/b.gif?e="} copyText( '
+        b"__BASE__ __FALLBACK__ child_process "
+        b'json:"msg_id" json:"encrypt_public_key"'
+        + b"\x00" * 1024
+    )
+    caps = []
+    layers = []
+    hm = {}
+    _scan_embedded_templates_and_obf(synthetic, caps, layers, hm)
+    inds = {c.indicator for c in caps}
+    assert {
+        "garble_obfuscation",
+        "xmrig_config_template",
+        "teamcity_xstream_rce",
+        "aws_ec2_recon",
+        "clickfix_lure",
+        "nodejs_dropper_template",
+        "c2_json_protocol",
+    }.issubset(inds)
+    assert hm.get("go_garble_suspected") is True
+    assert len(layers) == 1
+
