@@ -1,0 +1,112 @@
+controls:
+  - control_id: "NIST AU-9"
+    standard: "NIST"
+    title: "Protect audit logs from tampering or truncation (/var/log/btmp, wtmp, auth.log)"
+    semantics: "violation"
+    trigger_stages: ["Covering Tracks"]
+    trigger_keywords: ["btmp", "wtmp", "HISTFILE", "truncate", "log_wipe"]
+    required_evidence: "Log file size/integrity checks, auditd configuration, remote log forwarding state"
+    remediation_cmd: "chattr +a /var/log/auth.log && chmod 640 /var/log/btmp"
+    live_probe_cmd: "test -s /var/log/btmp && stat -c '%s' /var/log/auth.log"
+
+  - control_id: "NIST AC-6"
+    standard: "NIST"
+    title: "Enforce least privilege and restrict unauthorized SUID or pkexec escalation"
+    semantics: "violation"
+    trigger_stages: ["Privilege Escalation"]
+    trigger_keywords: ["pkexec", "sudo", "suid", "uid=0", "getcap", "setuid"]
+    required_evidence: "sudoers policy, SUID/capability inventory, uid transition events"
+    remediation_cmd: "chmod 0755 /usr/bin/pkexec && visudo -c"
+    live_probe_cmd: "(test -u /usr/bin/pkexec || grep -R 'NOPASSWD' /etc/sudoers* 2>/dev/null | grep -q . || getcap -r /usr/bin /bin 2>/dev/null | grep -q .) && echo FAIL || echo OK"
+
+  - control_id: "NIST SI-4"
+    standard: "NIST"
+    title: "Monitor inbound web and process anomalies for RCE payloads"
+    semantics: "detection_proof"
+    trigger_stages: ["Initial Access", "Post-Exploit", "Exfiltration"]
+    trigger_keywords: []
+    required_evidence: "SIEM/alert pipeline records, alert latency, sensor coverage inventory"
+    remediation_cmd: "Enable ModSecurity / WAF blocking mode and alert routing for CRS 932xxx hits"
+    live_probe_cmd: "pgrep -u www-data -f 'curl|bash|nc' >/dev/null && echo FAIL || echo OK"
+
+  - control_id: "PCI-DSS 10.3"
+    standard: "PCI-DSS"
+    title: "Forward audit logs to immutable remote syslog or SIEM sink"
+    semantics: "violation"
+    trigger_stages: ["Covering Tracks"]
+    trigger_keywords: ["btmp", "syslog", "rsyslog", "auditd", "/var/log/audit"]
+    required_evidence: "rsyslog/syslog-ng forwarding configuration, SIEM ingestion confirmation"
+    remediation_cmd: "Configure @@siem.internal:6514 in /etc/rsyslog.d/99-remote.conf"
+    live_probe_cmd: "grep -R '@@' /etc/rsyslog* /etc/syslog* 2>/dev/null | head -n 1"
+
+  - control_id: "PCI-DSS 7.2"
+    standard: "PCI-DSS"
+    title: "Restrict service account privileges (www-data) from interactive or root shells"
+    semantics: "indicator_only"
+    node_types: ["Process"]
+    badge_any: ["user:www-data"]
+    trigger_stages: []
+    trigger_keywords: []
+    required_evidence: "/etc/passwd login shell, sudoers entries for the service account, interactive/uid-0 session records"
+    remediation_cmd: "usermod -s /usr/sbin/nologin www-data"
+    live_probe_cmd: "getent passwd www-data | grep -E 'nologin|false'"
+
+  - control_id: "OJK POJK-11"
+    standard: "OJK"
+    title: "Preserve tamper-evident SHA-256 forensic artifact chain & timeline (POJK 11/2022 evidence integrity)"
+    semantics: "integrity_manifest"
+    always_pass_when_manifest_present: true
+    required_evidence: "Full 64-hex SHA-256 digest for every ingested stream; file-level digests for staged artifacts where the source records them"
+    remediation_cmd: "Export signed witcher_bundle.json with full 64-hex SHA-256 manifest"
+    live_probe_cmd: ""
+
+  - control_id: "OJK SEOJK-29 SLA"
+    standard: "OJK"
+    title: "Submit OJK initial cyber incident notice <=24h & full DFIR report <=5 working days (SEOJK 29/2022)"
+    semantics: "governance_sla"
+    manual_governance_required: true
+    required_evidence: "Regulator notice reference and submission timestamp"
+    remediation_cmd: "Submit initial cyber incident notice to OJK <=24h and full forensic report <=5 business days"
+    live_probe_cmd: ""
+
+  - control_id: "OJK SEOJK-29"
+    standard: "OJK"
+    title: "Isolate compromised workload and block external attacker C2 IP"
+    semantics: "indicator_only"
+    node_types: ["ExternalIP"]
+    trigger_stages: ["Initial Access", "Post-Exploit", "Exfiltration"]
+    trigger_keywords: ["externalip"]
+    match_mode: "all"
+    required_evidence: "Current firewall rule export or blocklist state for the observed external addresses, workload isolation record"
+    remediation_cmd: "nft add rule inet filter input ip saddr <attacker_ip> drop"
+    live_probe_cmd: "ss -tunp | grep ':4444' >/dev/null && echo FAIL || echo OK"
+
+  - control_id: "BI PBI-2/2024 SLA"
+    standard: "BI"
+    title: "Notify Bank Indonesia <=1 hour after cyber incident detection & submit payment impact brief (PBI No. 2/2024)"
+    semantics: "governance_sla"
+    manual_governance_required: true
+    required_evidence: "Regulator notice reference and submission timestamp"
+    remediation_cmd: "Dispatch BI KKS initial notification <=1h and record regulator reference in Governance"
+    live_probe_cmd: ""
+
+  - control_id: "BI PBI-23/6"
+    standard: "BI"
+    title: "Technical Control: Eradicate unauthorized systemd or cron persistence and re-verify binary hash"
+    semantics: "violation"
+    trigger_stages: ["Persistence"]
+    trigger_keywords: ["systemd", "helper.service", "cron", "ld.so.preload"]
+    required_evidence: "systemd unit / cron entry / authorized_keys modification telemetry or host file inventory"
+    remediation_cmd: "systemctl disable --now helper.service && rm -f /etc/systemd/system/helper.service"
+    live_probe_cmd: "test ! -f /etc/systemd/system/helper.service && echo OK"
+
+  - control_id: "BI PADG-24"
+    standard: "BI"
+    title: "Technical Control: Verify container image layers contain no unauthorized SUID backdoors or entrypoint hijacks"
+    semantics: "violation"
+    requires_scope: "docker"
+    trigger_stages: ["Persistence", "Privilege Escalation"]
+    trigger_keywords: ["docker", "layer", "entrypoint", "suid"]
+    required_evidence: "Container image layer inventory"
+    remediation_cmd: "Rebuild image from pinned digest and strip SUID bits in Dockerfile"
+    live_probe_cmd: "find /usr/local/bin /tmp /dev/shm -perm -4000 2>/dev/null | grep -q . && echo FAIL || echo OK"

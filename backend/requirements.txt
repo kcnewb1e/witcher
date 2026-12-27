@@ -1,0 +1,14 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
+networkx==3.4.2
+asyncssh==2.19.0
+pyyaml==6.0.2
+httpx==0.28.1
+python-multipart==0.0.20
+pytest==8.3.4
+weasyprint==63.1
+reportlab==4.2.5
+pefile==2024.8.26
+pyelftools==0.33
+yara-python==4.5.1

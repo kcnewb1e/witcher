@@ -1,0 +1,79 @@
+services:
+  witcher-api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: witcher-api
+    ports:
+      - "${WITCHER_BIND_ADDR:-127.0.0.1}:${WITCHER_PORT_API:-8000}:8000"
+    environment:
+      - WITCHER_AI_PROVIDER=${WITCHER_AI_PROVIDER:-heuristic}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OLLAMA_URL=${OLLAMA_URL:-http://ollama:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2}
+      - WITCHER_REDACT_PII=${WITCHER_REDACT_PII:-true}
+      - WITCHER_NOISE_THRESHOLD=${WITCHER_NOISE_THRESHOLD:-0.75}
+      - WITCHER_API_TOKEN=${WITCHER_API_TOKEN:-}
+      - WITCHER_CORS_ORIGINS=${WITCHER_CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      - WITCHER_RE_SANDBOX_URL=${WITCHER_RE_SANDBOX_URL:-http://re-sandbox:9090}
+    networks:
+      - default
+      - re_isolated
+    volumes:
+      - witcher-data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  witcher-ui:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: witcher-ui
+    ports:
+      - "${WITCHER_BIND_ADDR:-127.0.0.1}:${WITCHER_PORT_UI:-3000}:80"
+    depends_on:
+      witcher-api:
+        condition: service_healthy
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: witcher-ollama
+    profiles: ["local-ai"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+
+  demo-target:
+    build:
+      context: ./harness/demo_target
+      dockerfile: Dockerfile
+    container_name: witcher-demo-target
+    profiles: ["demo-target"]
+    ports:
+      - "2222:22"
+
+  re-sandbox:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    container_name: witcher-re-sandbox
+    networks:
+      - re_isolated
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  re_isolated:
+    internal: true
+
+volumes:
+  witcher-data:
+  ollama-models:

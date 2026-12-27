@@ -1,0 +1,636 @@
+import { useState } from "react";
+import { Copy, Check, Globe, ShieldCheck, FileCode, DownloadSimple, Eye, EyeSlash, UploadSimple, CircleNotch, Cpu } from "@phosphor-icons/react";
+import { ArtifactFlowRecord } from "../types";
+import { apiFetch } from "../utils/api";
+
+interface Props {
+  record: ArtifactFlowRecord;
+  onRecordUpdated?: (updated: ArtifactFlowRecord) => void;
+}
+
+const CAT_BADGE: Record<string, { label: string; cls: string }> = {
+  c2_suspicious: { label: "C2 / HIGH RISK", cls: "bg-red-950/70 border-red-700/70 text-red-300" },
+  download_cdn: { label: "DOWNLOAD / CDN", cls: "bg-amber-950/70 border-amber-700/70 text-amber-300" },
+  repo_release: { label: "REPO / RELEASE", cls: "bg-amber-950/60 border-amber-800/70 text-amber-200" },
+  external_api: { label: "EXTERNAL API", cls: "bg-amber-950/50 border-amber-800/60 text-amber-200" },
+  docs_oss: { label: "DOCS / OSS", cls: "bg-slate-800/70 border-slate-600/70 text-slate-300" },
+  social_community: { label: "SOCIAL", cls: "bg-slate-800/70 border-slate-600/70 text-slate-300" },
+  localhost_ipc: { label: "LOCALHOST", cls: "bg-sky-950/60 border-sky-700/60 text-sky-300" },
+  private_lan: { label: "PRIVATE LAN", cls: "bg-indigo-950/60 border-indigo-700/60 text-indigo-300" },
+  external_ip: { label: "EXTERNAL IP", cls: "bg-amber-950/60 border-amber-700/60 text-amber-200" },
+};
+
+function defangLocal(val: string): string {
+  if (val.startsWith("https://")) {
+    const rest = val.slice(8);
+    const i = rest.indexOf("/");
+    const host = i >= 0 ? rest.slice(0, i) : rest;
+    const path = i >= 0 ? rest.slice(i) : "";
+    return `hxxps://${host.replace(/\./g, "[.]")}${path}`;
+  }
+  if (val.startsWith("http://")) {
+    const rest = val.slice(7);
+    const i = rest.indexOf("/");
+    const host = i >= 0 ? rest.slice(0, i) : rest;
+    const path = i >= 0 ? rest.slice(i) : "";
+    return `hxxp://${host.replace(/\./g, "[.]")}${path}`;
+  }
+  return val.replace(/\./g, "[.]");
+}
+
+export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
+  const [copiedYara, setCopiedYara] = useState(false);
+  const [copiedIocs, setCopiedIocs] = useState(false);
+  const [defanged, setDefanged] = useState(true);
+  const [traceBusy, setTraceBusy] = useState(false);
+  const [traceErr, setTraceErr] = useState("");
+  const [traceText, setTraceText] = useState("");
+  const [vmpBusy, setVmpBusy] = useState(false);
+  const [vmpErr, setVmpErr] = useState("");
+
+  async function runVmpEmulation() {
+    setVmpBusy(true);
+    setVmpErr("");
+    try {
+      const res = await apiFetch(`/api/artifacts/${encodeURIComponent(record.case_id)}/vmp-unpack?timeout_sec=45`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+        setVmpErr(d.detail || `Emulation failed (${res.status})`);
+        return;
+      }
+      const updated: ArtifactFlowRecord = await res.json();
+      onRecordUpdated?.(updated);
+    } catch (err) {
+      setVmpErr(err instanceof Error ? err.message : "Emulation request failed");
+    } finally {
+      setVmpBusy(false);
+    }
+  }
+
+  async function downloadCaptureKit() {
+    const res = await apiFetch(`/api/artifacts/${encodeURIComponent(record.case_id)}/vmp-capture-kit`);
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${record.case_id}_capture_kit.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function copyYara() {
+    navigator.clipboard?.writeText(record.yara_draft);
+    setCopiedYara(true);
+    window.setTimeout(() => setCopiedYara(false), 1400);
+  }
+
+  const urlItems = record.ioc_details?.urls?.filter((u) => !u.is_noise) || [];
+  const ipItems = record.ioc_details?.ips?.filter((ip) => !ip.is_noise) || [];
+  const domainGroups = record.domain_groups || [];
+  const totalNet = urlItems.length > 0 || ipItems.length > 0
+    ? urlItems.length + ipItems.length
+    : record.embedded_urls.length + record.embedded_ips.length;
+
+  function copyAllIocs() {
+    const lines = [
+      ...(urlItems.length ? urlItems.map((u) => (defanged ? u.defanged : u.url)) : record.embedded_urls.map((u) => (defanged ? defangLocal(u) : u))),
+      ...(ipItems.length ? ipItems.map((ip) => (defanged ? ip.defanged : ip.value)) : record.embedded_ips.map((ip) => (defanged ? defangLocal(ip) : ip))),
+      ...record.suspicious_paths,
+    ];
+    navigator.clipboard?.writeText(lines.join("\n"));
+    setCopiedIocs(true);
+    window.setTimeout(() => setCopiedIocs(false), 1400);
+  }
+
+  async function downloadExport(fmt: "csv" | "json" | "md") {
+    const res = await apiFetch(
+      `/api/artifacts/${encodeURIComponent(record.case_id)}/iocs/export?fmt=${fmt}&defang=${defanged}`
+    );
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${record.case_id}_iocs.${fmt}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function uploadDynamicTrace(file?: File) {
+    setTraceBusy(true);
+    setTraceErr("");
+    try {
+      const fd = new FormData();
+      if (file) {
+        fd.append("file", file);
+      } else if (traceText.trim()) {
+        fd.append("trace_text", traceText);
+      } else {
+        setTraceErr("Pilih file trace atau tempel ringkasan Sysmon/Procmon/PCAP.");
+        return;
+      }
+      const res = await apiFetch(`/api/artifacts/${encodeURIComponent(record.case_id)}/dynamic-trace`, {
+        method: "POST",
+        body: fd,
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+        setTraceErr(d.detail || `Upload failed (${res.status})`);
+        return;
+      }
+      const updated: ArtifactFlowRecord = await res.json();
+      onRecordUpdated?.(updated);
+      setTraceText("");
+    } catch (err) {
+      setTraceErr(err instanceof Error ? err.message : "Trace comparison failed");
+    } finally {
+      setTraceBusy(false);
+    }
+  }
+
+  const dyn = record.dynamic_comparison;
+
+  return (
+    <div className="flex-1 overflow-y-auto p-5 space-y-5 bg-[#090C11]">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-slate-100">Categorized IOCs, Runtime Trace Compare &amp; YARA Draft</h2>
+          <p className="text-[11px] text-slate-400">
+            Dipisahkan berdasarkan risk tier (C2 vs CDN/Repo vs OSS/Social); default defanged (`hxxps://`) untuk keamanan sharing.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono-tech">
+          <button
+            onClick={() => setDefanged((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border ${
+              defanged ? "bg-emerald-950/50 border-emerald-700/70 text-emerald-300" : "bg-amber-950/50 border-amber-700/70 text-amber-300"
+            }`}
+          >
+            {defanged ? <EyeSlash className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            <span>{defanged ? "Defanged" : "Raw Live"}</span>
+          </button>
+          <button onClick={copyAllIocs} className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#131823] border border-white/[0.08] hover:border-sky-500 text-slate-200">
+            {copiedIocs ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>{copiedIocs ? "Copied" : "Copy All"}</span>
+          </button>
+          {(["csv", "json", "md"] as const).map((fmt) => (
+            <button
+              key={fmt}
+              onClick={() => downloadExport(fmt)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#131823] border border-white/[0.08] hover:border-sky-500 text-slate-300 uppercase"
+            >
+              <DownloadSimple className="w-3 h-3" />
+              {fmt}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Kill-Switch & Execution Guards (HTTP/DNS canary, Mutex, Geo/Locale, Time-bomb, Anti-Analysis) */}
+      {record.kill_switch_report?.detected && (record.kill_switch_report.findings?.length || 0) > 0 && (
+        <section className="bg-purple-950/30 border border-purple-700/60 rounded-lg p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-purple-200 uppercase font-mono-tech text-[11px]">
+              Kill-Switch &amp; Execution Guards ({record.kill_switch_report.count})
+            </span>
+          </div>
+          <div className="space-y-1.5">
+            {record.kill_switch_report.findings?.map((kf, i) => (
+              <div key={i} className="px-3 py-2 rounded bg-[#090C11] border border-purple-800/40 text-xs space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2 font-mono-tech text-[10.5px]">
+                  <span className="px-1.5 py-0.5 rounded bg-purple-950 border border-purple-700/70 text-purple-200 uppercase text-[9px]">
+                    {kf.kind}
+                  </span>
+                  <span className={`px-1.5 py-0.5 rounded border text-[9px] uppercase ${kf.confidence === "high" ? "bg-red-950/60 border-red-700/60 text-red-300" : "bg-amber-950/50 border-amber-700/60 text-amber-300"}`}>
+                    {kf.confidence}
+                  </span>
+                  {kf.mitre && (
+                    <span className="px-1.5 py-0.5 rounded bg-sky-950/60 border border-sky-700/60 text-sky-300 text-[9px]">
+                      {kf.mitre}
+                    </span>
+                  )}
+                  <span className="text-slate-100 break-all">{defanged ? defangLocal(kf.indicator) : kf.indicator}</span>
+                </div>
+                <div className="text-[11px] text-slate-400">{kf.summary}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Commercial Packer / Virtualizer Blind-Spot Banner (mutates to resolved style once Tier 2 unpack recovers IOCs) */}
+      {record.packer_report?.is_static_blind_spot && (() => {
+        const bsResolved = record.network_blind_spot && record.network_blind_spot.active === false && record.network_blind_spot.blind_spot_type === "resolved_by_unpack";
+        return (
+        <section className={`${bsResolved ? "bg-emerald-950/25 border-emerald-600/50" : "bg-red-950/35 border-red-700/60"} border rounded-lg p-4 space-y-2.5 text-xs`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className={`font-mono-tech text-[11px] font-bold uppercase ${bsResolved ? "text-emerald-300" : "text-red-300"}`}>
+              {bsResolved ? "Static Blind Spot Resolved: " : "Static Blind Spot: "}{record.packer_report.protector} ({record.packer_report.kind})
+            </span>
+            <div className="flex flex-wrap gap-1.5 font-mono-tech text-[9.5px]">
+              {record.packer_report.raw_text_wiped && (
+                <span className="px-1.5 py-0.5 rounded bg-red-950 border border-red-700/70 text-red-200 uppercase">
+                  Code Wiped ({(record.packer_report.wiped_sections || []).join(", ")})
+                </span>
+              )}
+              {record.packer_report.dominant_section && (
+                <span className="px-1.5 py-0.5 rounded bg-[#090C11] border border-red-800/60 text-red-200">
+                  {record.packer_report.dominant_section}: {((record.packer_report.dominant_section_ratio || 0) * 100).toFixed(1)}% · Ent {record.packer_report.dominant_entropy}
+                </span>
+              )}
+              {record.packer_report.masquerade_hint && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-950 border border-amber-700/70 text-amber-200 uppercase">
+                  {record.packer_report.masquerade_hint.mitre} Unsigned Masquerade
+                </span>
+              )}
+            </div>
+          </div>
+          <p className="text-red-100/90 leading-snug">{record.packer_report.static_limit_reason}</p>
+          {record.packer_report.masquerade_hint && (
+            <p className="text-[11px] text-amber-200/90">{record.packer_report.masquerade_hint.reason}</p>
+          )}
+          {Array.isArray(record.packer_report.recommended_workflow) && record.packer_report.recommended_workflow.length > 0 && (
+            <ol className="list-decimal list-inside space-y-1 text-[11px] text-slate-200 pt-1 border-t border-red-800/40">
+              {record.packer_report.recommended_workflow.map((step, i) => (
+                <li key={i}>{step}</li>
+              ))}
+            </ol>
+          )}
+          {record.vmp_analysis?.analyzed && (
+            <div className="pt-2.5 border-t border-red-800/40 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 font-mono-tech text-[10px]">
+                  <span className="px-1.5 py-0.5 rounded bg-[#090C11] border border-red-700/60 text-red-200">
+                    {record.vmp_analysis.vmp_gen_hint || "Virtualizer"}
+                  </span>
+                  {record.vmp_analysis.ep_va && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#090C11] border border-white/[0.1] text-slate-200">
+                      EP {record.vmp_analysis.ep_va} ({record.vmp_analysis.ep_section})
+                    </span>
+                  )}
+                  <span className={`px-1.5 py-0.5 rounded border ${record.vmp_analysis.vmenter_confirmed ? "bg-purple-950/70 border-purple-600/70 text-purple-200" : "bg-slate-900 border-slate-700 text-slate-300"}`}>
+                    VMENTER: {record.vmp_analysis.vmenter_confirmed ? "CONFIRMED" : "UNCONFIRMED"} ({record.vmp_analysis.vmenter_stub_count_est || 0} est)
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono-tech text-[10.5px]">
+                  {record.has_raw_blob && (
+                    <button
+                      disabled={vmpBusy}
+                      onClick={runVmpEmulation}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-purple-700 hover:bg-purple-600 disabled:opacity-50 text-white font-semibold"
+                    >
+                      {vmpBusy ? <CircleNotch className="w-3.5 h-3.5 animate-spin" /> : <Cpu className="w-3.5 h-3.5" />}
+                      <span>{vmpBusy ? "Emulating..." : "Run Isolated Unpack"}</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={downloadCaptureKit}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#131823] border border-white/[0.12] hover:border-sky-500 text-slate-200"
+                  >
+                    <DownloadSimple className="w-3.5 h-3.5" />
+                    <span>Capture Kit (.md)</span>
+                  </button>
+                </div>
+              </div>
+              {Array.isArray(record.vmp_analysis.anti_analysis_profile) && record.vmp_analysis.anti_analysis_profile.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {record.vmp_analysis.anti_analysis_profile.map((ap) => (
+                    <span
+                      key={ap.id}
+                      title={`${ap.note} [${ap.matched_apis.join(", ")}]`}
+                      className="px-2 py-0.5 rounded bg-amber-950/50 border border-amber-700/60 font-mono-tech text-[9.5px] text-amber-200"
+                    >
+                      {ap.mitre} · {ap.label}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {vmpErr && <div className="text-[11px] text-red-300 font-mono-tech">{vmpErr}</div>}
+              {record.vmp_analysis.emulation_result && (
+                <div className="p-2.5 rounded bg-[#090C11] border border-purple-700/50 space-y-1 text-[11px] font-mono-tech">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-purple-300 font-bold uppercase">
+                      Tier 2 ({record.vmp_analysis.emulation_result.engine || "unicorn"}): {record.vmp_analysis.emulation_result.status}
+                    </span>
+                    {record.vmp_analysis.emulation_result.oep_va && (
+                      <span className="text-emerald-300">BASE/OEP {record.vmp_analysis.emulation_result.oep_va}</span>
+                    )}
+                    {(record.vmp_analysis.emulation_result.elapsed_sec || 0) > 0 && (
+                      <span className="text-slate-400">
+                        {record.vmp_analysis.emulation_result.api_trace?.length ?? record.vmp_analysis.emulation_result.insns_executed ?? 0} API calls · {record.vmp_analysis.emulation_result.elapsed_sec}s
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-slate-300 font-sans">{record.vmp_analysis.emulation_result.detail}</div>
+                  {record.vmp_analysis.emulation_result.setup_hint && (
+                    <div className="text-amber-300 text-[10.5px] break-all">{record.vmp_analysis.emulation_result.setup_hint}</div>
+                  )}
+                  {(record.vmp_analysis.emulation_result.messages?.length || 0) > 0 && (
+                    <div className="text-rose-300 text-[10px] break-all">
+                      Runtime Messages: {record.vmp_analysis.emulation_result.messages?.slice(0, 4).join(" | ")}
+                    </div>
+                  )}
+                  {(record.vmp_analysis.emulation_result.memory_regions_written?.length || 0) > 0 && (
+                    <div className="text-emerald-300 text-[10px]">
+                      Decrypted Sections:{" "}
+                      {record.vmp_analysis.emulation_result.memory_regions_written?.map((m) => `${m.section} (ent ${m.entropy_sample})`).join(", ")}
+                    </div>
+                  )}
+                  {(record.vmp_analysis.emulation_result.recovered_urls?.length || 0) > 0 && (
+                    <div className="text-amber-300 text-[10px] break-all">
+                      Recovered URLs: {record.vmp_analysis.emulation_result.recovered_urls?.slice(0, 6).map((u) => (defanged ? defangLocal(u) : u)).join(", ")}
+                    </div>
+                  )}
+                  {(record.vmp_analysis.emulation_result.recovered_ips?.length || 0) > 0 && (
+                    <div className="text-amber-300 text-[10px]">
+                      Recovered IPs: {record.vmp_analysis.emulation_result.recovered_ips?.slice(0, 8).map((ip) => (defanged ? defangLocal(ip) : ip)).join(", ")}
+                    </div>
+                  )}
+                  {(record.vmp_analysis.emulation_result.resolved_apis?.length || 0) > 0 && (
+                    <div className="text-emerald-300 text-[10px]">
+                      Resolved APIs ({record.vmp_analysis.emulation_result.resolved_apis?.length}):{" "}
+                      {record.vmp_analysis.emulation_result.resolved_apis?.slice(0, 12).map((a) => `${a.dll}!${a.api}`).join(", ")}
+                    </div>
+                  )}
+                  {(record.vmp_analysis.emulation_result.api_trace?.length || 0) > 0 && (
+                    <div className="pt-1 border-t border-white/[0.06] text-[10px] text-slate-300 space-y-0.5 max-h-36 overflow-y-auto">
+                      {record.vmp_analysis.emulation_result.api_trace?.slice(0, 20).map((t, idx) => (
+                        <div key={idx}>
+                          <span className="text-slate-500">{idx + 1}.</span> {t.dll}!{t.api}
+                          {t.arg && <span className="text-sky-300"> ({t.arg})</span>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              {!record.vmp_analysis.emulation_result && record.vmp_analysis.emulation_available && !record.vmp_analysis.emulation_available.available && (
+                <div className="text-[10.5px] font-mono-tech text-amber-200/80">
+                  Tier 2 sidecar standby: {record.vmp_analysis.emulation_available.reason} ({record.vmp_analysis.emulation_available.setup_hint})
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+        );
+      })()}
+
+      {/* Network Blind-Spot Warning when network APIs exist with 0 plaintext IOCs (skip duplicate if packer banner already shown) */}
+      {record.network_blind_spot?.active && !(record.network_blind_spot.blind_spot_type === "encrypted_packer" && record.packer_report?.is_static_blind_spot) && (
+        <div className="bg-amber-950/35 border border-amber-600/60 rounded-lg p-3.5 space-y-1.5 text-xs">
+          <div className="font-mono-tech text-[11px] font-bold text-amber-300 uppercase">
+            {record.network_blind_spot.blind_spot_type === "encrypted_packer"
+              ? `Encrypted Payload Blind Spot: ${record.network_blind_spot.protector || "Packer"}`
+              : `Network Blind Spot: ${record.network_blind_spot.network_api_count} Net APIs & 0 Plaintext IOCs`}
+          </div>
+          <div className="text-amber-100/90 leading-snug">{record.network_blind_spot.reason}</div>
+          <div className="text-[11px] text-amber-200/75">{record.network_blind_spot.recommendation}</div>
+        </div>
+      )}
+
+      {/* Recovered Obfuscated Strings (.rdata / string table) */}
+      {(record.obf_string_report?.decoded_count || 0) > 0 && (
+        <section className="bg-[#0E131D] border border-emerald-700/50 rounded-lg p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-emerald-200">
+              Recovered Obfuscated Strings ({record.obf_string_report?.decoded_count}/{record.obf_string_report?.encoded_count})
+            </span>
+            <span className="font-mono-tech text-[10px] px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-700/60 text-emerald-300">
+              {record.obf_string_report?.method} · key={record.obf_string_report?.key_used || "-"}
+            </span>
+          </div>
+          <div className="max-h-56 overflow-y-auto divide-y divide-white/[0.05] font-mono-tech text-[11px] bg-[#090C11] rounded border border-white/[0.06]">
+            {(record.obf_string_report?.decoded_strings || []).slice(0, 40).map((ds, i) => (
+              <div key={i} className="px-3 py-1.5 flex items-baseline gap-3">
+                <span className="text-emerald-300 break-all min-w-[200px]">{ds.decoded}</span>
+                <span className="text-slate-600 text-[9.5px] truncate ml-auto max-w-[220px]">{ds.encoded}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Import-XREF Call-Sites (r2 real network/injection sinks) */}
+      {Array.isArray(record.import_sinks) && record.import_sinks.length > 0 && (
+        <section className="bg-[#0E131D] border border-white/[0.06] rounded-lg p-4 space-y-2">
+          <div className="text-xs font-semibold text-slate-200">
+            Import-XREF Sink Call-Sites ({record.import_sinks.length})
+          </div>
+          <div className="flex flex-wrap gap-1.5 font-mono-tech text-[10.5px]">
+            {record.import_sinks.slice(0, 24).map((sk, i) => (
+              <span
+                key={i}
+                className={`px-2 py-1 rounded border ${
+                  sk.category === "network"
+                    ? "bg-red-950/40 border-red-800/60 text-red-200"
+                    : sk.category === "injection"
+                    ? "bg-purple-950/40 border-purple-800/60 text-purple-200"
+                    : "bg-[#131823] border-white/[0.08] text-slate-300"
+                }`}
+              >
+                {sk.caller} -&gt; {sk.api} <span className="opacity-60">@{sk.call_site}</span>
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Grouped Domains summary strip */}
+      {domainGroups.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {domainGroups.map((g) => {
+            const badge = CAT_BADGE[g.category] || { label: g.category.toUpperCase(), cls: "bg-slate-800 border-slate-600 text-slate-300" };
+            return (
+              <div key={g.domain} className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-md border text-[11px] font-mono-tech ${badge.cls}`}>
+                <span>{defanged ? g.defanged_domain : g.domain}</span>
+                <span className="text-[9px] opacity-80">{badge.label} · x{g.count}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="grid md:grid-cols-2 gap-4">
+        <section className="bg-[#0E131D] border border-white/[0.06] rounded-lg p-4 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+              <Globe weight="duotone" className="w-4 h-4 text-sky-400" />
+              <span>Network Indicators ({totalNet})</span>
+            </div>
+            {(record.ioc_details?.dropped_noise_urls || 0) + (record.ioc_details?.dropped_noise_ips || 0) > 0 && (
+              <span className="text-[10px] font-mono-tech text-slate-500">
+                Filtered {record.ioc_details?.dropped_noise_urls || 0} XML/frag, {record.ioc_details?.dropped_noise_ips || 0} version-IPs
+              </span>
+            )}
+          </div>
+          {totalNet === 0 ? (
+            <div className="text-xs text-slate-500">Tidak ada URL atau IP routable terdeteksi.</div>
+          ) : (
+            <div className="space-y-1.5 font-mono-tech text-[11px] max-h-72 overflow-y-auto">
+              {(urlItems.length ? urlItems : record.embedded_urls.map((u) => ({ url: u, defanged: defangLocal(u), category: "external_api", risk_tier: "medium", reason: "" }))).map((u, i) => {
+                const badge = CAT_BADGE[u.category] || CAT_BADGE.external_api;
+                return (
+                  <div key={`u-${i}`} className="px-2.5 py-1.5 rounded bg-[#131823] border border-white/[0.04] break-all space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className={`text-[9px] px-1.5 py-0.5 rounded border ${badge.cls}`}>{badge.label}</span>
+                      <span className="text-slate-200">{defanged ? u.defanged : u.url}</span>
+                    </div>
+                    {u.reason && <div className="text-[10px] text-slate-500 font-sans">{u.reason}</div>}
+                  </div>
+                );
+              })}
+              {(ipItems.length ? ipItems : record.embedded_ips.map((ip) => ({ value: ip, defanged: defangLocal(ip), category: "external_ip", risk_tier: "medium", reason: "" }))).map((ip, i) => {
+                const badge = CAT_BADGE[ip.category] || CAT_BADGE.external_ip;
+                return (
+                  <div key={`ip-${i}`} className="px-2.5 py-1.5 rounded bg-[#131823] border border-white/[0.04] break-all space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className={`text-[9px] px-1.5 py-0.5 rounded border ${badge.cls}`}>{badge.label}</span>
+                      <span className="text-slate-200">{defanged ? ip.defanged : ip.value}</span>
+                    </div>
+                    {ip.reason && <div className="text-[10px] text-slate-500 font-sans">{ip.reason}</div>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {record.suspicious_paths.length > 0 && (
+            <div className="pt-2 border-t border-white/[0.06] space-y-1 font-mono-tech text-[11px]">
+              <div className="text-[10px] text-red-300 uppercase">Sensitive OS / Persistence Paths</div>
+              {record.suspicious_paths.map((p, i) => (
+                <div key={i} className="text-slate-300 break-all">{p}</div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="bg-[#0E131D] border border-white/[0.06] rounded-lg p-4 space-y-2">
+          <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+            <ShieldCheck weight="duotone" className="w-4 h-4 text-sky-400" />
+            <span>Capabilities &amp; MITRE ({record.capabilities.length})</span>
+          </div>
+          {record.capabilities.length === 0 ? (
+            <div className="text-xs text-slate-500">Tidak ada capability indicator berbahaya terdeteksi.</div>
+          ) : (
+            <div className="space-y-1.5 max-h-72 overflow-y-auto">
+              {record.capabilities.map((c, i) => (
+                <div key={i} className="px-2.5 py-2 rounded bg-[#131823] border border-white/[0.05] text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono-tech text-slate-100 text-[11px]">{c.indicator}</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="px-1.5 py-0.5 rounded bg-white/[0.05] font-mono-tech text-[9px] text-slate-400 uppercase">
+                        {c.category}
+                      </span>
+                      {c.mitre && (
+                        <span className="px-1.5 py-0.5 rounded bg-sky-950/60 border border-sky-700/60 font-mono-tech text-[10px] text-sky-300">
+                          {c.mitre}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">{c.capability}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Optional Dynamic Trace Import (Static vs Runtime Comparison) */}
+      <section className="bg-[#0E131D] border border-white/[0.06] rounded-lg p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+              <UploadSimple weight="duotone" className="w-4 h-4 text-purple-400" />
+              <span>Dynamic Trace Comparison (Static vs Runtime)</span>
+            </div>
+            <p className="text-[11px] text-slate-400">Upload JSON/CSV/text dari Sysmon, Procmon, PCAP, atau sandbox summary untuk cross-check prediksi statis.</p>
+          </div>
+          <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1 rounded bg-purple-700 hover:bg-purple-600 text-[11px] font-semibold text-white">
+            {traceBusy ? <CircleNotch className="w-3.5 h-3.5 animate-spin" /> : <UploadSimple className="w-3.5 h-3.5" />}
+            <span>Upload Trace</span>
+            <input
+              type="file"
+              accept=".json,.jsonl,.csv,.txt,.log"
+              className="hidden"
+              disabled={traceBusy}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) uploadDynamicTrace(f);
+                e.currentTarget.value = "";
+              }}
+            />
+          </label>
+        </div>
+
+        <div className="flex gap-2">
+          <input
+            value={traceText}
+            onChange={(e) => setTraceText(e.target.value)}
+            placeholder="Atau tempel log runtime (e.g. dst=198.51.100.77:8080 GET http://...)"
+            className="flex-1 px-3 py-1.5 rounded bg-[#090C11] border border-white/[0.08] font-mono-tech text-[11px] text-slate-200"
+          />
+          <button
+            disabled={traceBusy || !traceText.trim()}
+            onClick={() => uploadDynamicTrace()}
+            className="px-3 py-1.5 rounded bg-[#151C2B] border border-purple-700/60 hover:bg-purple-900/40 disabled:opacity-40 text-[11px] font-semibold text-purple-200"
+          >
+            Compare
+          </button>
+        </div>
+        {traceErr && <div className="text-[11px] text-red-300 font-mono-tech">{traceErr}</div>}
+
+        {dyn && dyn.trace_filename && (
+          <div className="grid sm:grid-cols-3 gap-2.5 text-[11px] pt-1">
+            <div className="bg-emerald-950/25 border border-emerald-800/50 rounded p-2.5 space-y-1">
+              <div className="font-mono-tech text-[10px] text-emerald-300 font-semibold">
+                MATCHED RUNTIME ({dyn.coverage_pct ?? 0}% coverage)
+              </div>
+              <div className="text-slate-300 font-mono-tech break-all">
+                {[...(dyn.matched_domains || []), ...(dyn.matched_ips || []), ...(dyn.matched_files || [])].join(", ") || "None"}
+              </div>
+            </div>
+            <div className="bg-[#131823] border border-white/[0.06] rounded p-2.5 space-y-1">
+              <div className="font-mono-tech text-[10px] text-slate-400 font-semibold">
+                STATIC ONLY (NOT SEEN IN TRACE)
+              </div>
+              <div className="text-slate-400 font-mono-tech break-all">
+                {[...(dyn.unseen_domains || []), ...(dyn.unseen_ips || []), ...(dyn.unseen_files || [])].join(", ") || "None"}
+              </div>
+            </div>
+            <div className="bg-amber-950/25 border border-amber-800/50 rounded p-2.5 space-y-1">
+              <div className="font-mono-tech text-[10px] text-amber-300 font-semibold">
+                RUNTIME ONLY (DYNAMIC / UNPACKED)
+              </div>
+              <div className="text-amber-200 font-mono-tech break-all">
+                {[...(dyn.runtime_only_domains || []), ...(dyn.runtime_only_ips || [])].join(", ") || "None"}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* YARA Draft */}
+      <section className="bg-[#0E131D] border border-white/[0.06] rounded-lg overflow-hidden">
+        <div className="px-4 py-2.5 border-b border-white/[0.06] flex items-center justify-between">
+          <span className="text-xs font-semibold text-slate-200 flex items-center gap-2">
+            <FileCode weight="duotone" className="w-4 h-4 text-emerald-400" />
+            Auto-Generated YARA Rule Draft
+          </span>
+          <button
+            onClick={copyYara}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#131823] border border-white/[0.08] hover:border-emerald-500 text-[11px] font-mono-tech text-slate-200"
+          >
+            {copiedYara ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            {copiedYara ? "Copied" : "Copy YARA"}
+          </button>
+        </div>
+        <pre className="p-4 bg-[#06080D] font-mono-tech text-[11px] text-emerald-200 overflow-x-auto whitespace-pre-wrap">
+          {record.yara_draft}
+        </pre>
+      </section>
+    </div>
+  );
+}
