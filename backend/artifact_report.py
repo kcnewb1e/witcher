@@ -334,149 +334,328 @@ def _svg_pie_chart(rec: Dict[str, Any]) -> str:
 
 
 def _svg_flow_dag(rec: Dict[str, Any]) -> str:
-    """Render a crisp, proportional vector SVG DAG flow diagram on an obsidian grid.
+    """Render a BloodHound-style tactical node-link DAG matching the Witcher UI canvas.
 
-    Never squishes aspect ratio: viewBox height scales dynamically with the number of rows.
+    Uses real flow_graph nodes/edges, topological left-to-right layering, distinct node shapes
+    (circle / hexagon / diamond), dashed bezier arrows with pill labels, and exact aspect ratio.
     """
+    import math
+    from collections import deque
+
     graph = rec.get("flow_graph") or {}
     raw_nodes = list(graph.get("nodes") or [])
     raw_edges = list(graph.get("edges") or [])
     if not raw_nodes:
         return ""
 
+    # Prioritize root + connected high-risk nodes (keep canvas crisp and uncrowded)
     max_nodes = 12
-    nodes = raw_nodes[:max_nodes]
-    extra_count = max(0, len(raw_nodes) - max_nodes)
-    idx_by_id = {str(n.get("id")): i for i, n in enumerate(nodes)}
+    if len(raw_nodes) > max_nodes:
+        scored = sorted(
+            enumerate(raw_nodes),
+            key=lambda it: (
+                0 if it[0] == 0 else 1,
+                0 if it[1].get("is_choke_point") else 1,
+                it[0],
+            ),
+        )
+        keep_ids = {str(n.get("id")) for _, n in scored[:max_nodes]}
+        nodes = [n for n in raw_nodes if str(n.get("id")) in keep_ids][:max_nodes]
+    else:
+        nodes = raw_nodes
 
-    # 3 columns snake/grid layout keeps every node wide and legible on A4 portrait
-    cols = 3
-    node_w = 212
-    node_h = 68
-    gap_x = 34
-    gap_y = 32
-    pad_x = 24
-    pad_t = 40
-    pad_b = 26 if not extra_count else 38
+    node_by_id = {str(n.get("id")): n for n in nodes}
+    edges = [
+        e for e in raw_edges
+        if str(e.get("source")) in node_by_id and str(e.get("target")) in node_by_id
+        and str(e.get("source")) != str(e.get("target"))
+    ]
 
-    n_rows = (len(nodes) + cols - 1) // cols
-    vb_w = pad_x * 2 + cols * node_w + (cols - 1) * gap_x
-    vb_h = pad_t + n_rows * node_h + (n_rows - 1) * gap_y + pad_b
+    # Compute in-degree / out-degree for topological layering
+    adj: Dict[str, List[str]] = {nid: [] for nid in node_by_id}
+    indeg: Dict[str, int] = {nid: 0 for nid in node_by_id}
+    outdeg: Dict[str, int] = {nid: 0 for nid in node_by_id}
+    for e in edges:
+        s, t = str(e.get("source")), str(e.get("target"))
+        adj[s].append(t)
+        indeg[t] += 1
+        outdeg[s] += 1
 
-    def _stage_color(stage: str) -> str:
+    # Assign column/layer (BFS from roots, fallback to stage bucket)
+    def _stage_col(stage: str) -> int:
         s = (stage or "").lower()
+        if "initial" in s or "entry" in s:
+            return 0
+        if "post" in s or "unpack" in s or "lib" in s:
+            return 1
+        if "lateral" in s or "exec" in s or "persist" in s or "evasion" in s:
+            return 2
         if "exfil" in s or "c2" in s or "impact" in s:
-            return "#dc2626"  # Crimson
-        if "persist" in s or "evasion" in s or "defense" in s:
-            return "#d97706"  # Amber
-        if "initial" in s or "entry" in s or "exec" in s:
-            return "#38bdf8"  # Cyan
-        if "lateral" in s or "priv" in s:
-            return "#a78bfa"  # Violet
-        return "#64748b"      # Slate
+            return 3
+        return 1
 
-    positions: Dict[int, tuple[float, float]] = {}
-    for i in range(len(nodes)):
-        r = i // cols
-        c = i % cols
-        # Snake ordering on odd rows for natural left-to-right-to-down flow
-        if r % 2 == 1:
-            c = (cols - 1) - c
-        x = pad_x + c * (node_w + gap_x)
-        y = pad_t + r * (node_h + gap_y)
-        positions[i] = (x, y)
+    layer: Dict[str, int] = {}
+    roots = [nid for nid, d in indeg.items() if d == 0]
+    if not roots:
+        roots = [str(nodes[0].get("id"))]
+    q = deque()
+    for r in roots:
+        layer[r] = 0
+        q.append(r)
+    while q:
+        u = q.popleft()
+        for v in adj.get(u, []):
+            cand = min(4, layer[u] + 1)
+            if v not in layer or cand > layer[v]:
+                # Prevent cycles from pushing forever
+                if cand <= 4:
+                    layer[v] = cand
+                    if cand < 4:
+                        q.append(v)
+
+    for n in nodes:
+        nid = str(n.get("id"))
+        if nid not in layer:
+            layer[nid] = _stage_col(str(n.get("stage") or ""))
+
+    # Group into columns and compact empty columns
+    cols_map: Dict[int, List[Dict[str, Any]]] = {}
+    for n in nodes:
+        c = layer[str(n.get("id"))]
+        cols_map.setdefault(c, []).append(n)
+    ordered_cols = [cols_map[k] for k in sorted(cols_map.keys())]
+    n_cols = len(ordered_cols)
+    max_in_col = max((len(col) for col in ordered_cols), default=1)
+
+    # Dynamic wide horizontal canvas matching the Witcher UI workbench
+    vb_w = max(960, 120 + n_cols * 220)
+    vb_h = max(430, min(580, 90 + max_in_col * 84))
+    pad_x = 86
+    pad_y = 58
+    usable_w = max(1, vb_w - pad_x * 2)
+    usable_h = max(1, vb_h - pad_y * 2)
+
+    pos: Dict[str, tuple[float, float]] = {}
+    for ci, col in enumerate(ordered_cols):
+        cx = pad_x + (usable_w * ci / max(1, n_cols - 1)) if n_cols > 1 else vb_w / 2.0
+        m = len(col)
+        for ri, n in enumerate(col):
+            if m == 1:
+                cy = vb_h / 2.0
+            else:
+                step = usable_h / (m - 1)
+                cy = pad_y + ri * step
+            pos[str(n.get("id"))] = (cx, cy)
+
+    def _node_style(n: Dict[str, Any]) -> tuple[str, str, str, str]:
+        """Return (shape, stroke_color, fill_tint, icon_kind)."""
+        stage = str(n.get("stage") or "").lower()
+        ntype = str(n.get("node_type") or "").lower()
+        label = str(n.get("label") or "").lower()
+        risk = int(n.get("risk_score") or 0)
+
+        if "persist" in stage or "evasion" in label or "guard" in label or "kill-switch" in label:
+            shape, icon = "diamond", "gear"
+        elif "exfil" in stage or "http" in label or "ip" in ntype or "url" in ntype or any(c.isdigit() for c in label[:3]) and "." in label or ".com" in label or ".org" in label or ".to" in label:
+            shape, icon = "hex", "cloud"
+        elif "initial" in stage or "clr main" in label or "entry" in label:
+            shape, icon = "circle", "lock"
+        elif "unpacked" in label or "exec" in label or "process" in label:
+            shape, icon = "circle", "term"
+        elif "lib" in label or "dll" in label or "pe /" in label:
+            shape, icon = "circle", "cube"
+        elif "file" in label or "temp" in label:
+            shape, icon = "circle", "doc"
+        else:
+            shape, icon = "circle", "bug"
+
+        risk = int(n.get("risk_score") or 0)
+        is_choke = bool(n.get("is_choke_point"))
+        if risk >= 80 or is_choke and ("unpacked" in label or "guard" in label or "kill-switch" in label) or "persist" in stage or "evasion" in label or "guard" in label or "file" in label or "unpacked" in label:
+            if "initial" in stage or "clr main" in label:
+                stroke, tint = "#38bdf8", "#0d1f2d"
+            elif "unpacked" in label or "persist" in stage or "evasion" in label or "guard" in label or "file" in label or risk >= 80:
+                stroke, tint = "#ef4444", "#241016"
+            else:
+                stroke, tint = "#f59e0b", "#221a10"
+        elif "initial" in stage or "clr main" in label or "entry" in label:
+            stroke, tint = "#38bdf8", "#0d1f2d"
+        elif "exfil" in stage or "lateral" in stage or "process" in label or "embedded pe" in label:
+            if any(k in label for k in ("sqlite", "docs", "microsoft")):
+                stroke, tint = "#64748b", "#141923"
+            elif any(c.isdigit() for c in label[:3]) and ":" in label:
+                stroke, tint = "#ef4444", "#241016"
+            else:
+                stroke, tint = "#f59e0b", "#221a10"
+        else:
+            stroke, tint = "#64748b", "#141923"
+        return shape, stroke, tint, icon
+
+    def _icon_svg(kind: str, cx: float, cy: float, color: str) -> str:
+        """Pure line/rect/circle/polygon icons (zero SVG arc commands for WeasyPrint safety)."""
+        x, y = cx - 9, cy - 9
+        if kind == "lock":
+            return (
+                f'<rect x="{x+3}" y="{y+8}" width="12" height="8" rx="1.8" fill="none" stroke="{color}" stroke-width="1.5"/>'
+                f'<polyline points="{x+6},{y+8} {x+6},{y+4.5} {x+12},{y+4.5} {x+12},{y+8}" fill="none" stroke="{color}" stroke-width="1.5"/>'
+                f'<circle cx="{cx}" cy="{y+12}" r="1.1" fill="{color}"/>'
+            )
+        if kind == "cloud":
+            return (
+                f'<circle cx="{x+6.5}" cy="{y+11}" r="3.2" fill="none" stroke="{color}" stroke-width="1.35"/>'
+                f'<circle cx="{x+10.2}" cy="{y+8.8}" r="3.6" fill="none" stroke="{color}" stroke-width="1.35"/>'
+                f'<circle cx="{x+13.2}" cy="{y+11.2}" r="2.6" fill="none" stroke="{color}" stroke-width="1.35"/>'
+                f'<rect x="{x+5.5}" y="{y+9.8}" width="8.5" height="4.2" fill="#090c11" stroke="none"/>'
+                f'<line x1="{x+6}" y1="{y+14}" x2="{x+13.5}" y2="{y+14}" stroke="{color}" stroke-width="1.4" stroke-linecap="round"/>'
+                f'<line x1="{cx}" y1="{y+12.8}" x2="{cx}" y2="{y+8.8}" stroke="{color}" stroke-width="1.3" stroke-linecap="round"/>'
+                f'<polyline points="{cx-2},{y+10.5} {cx},{y+8.5} {cx+2},{y+10.5}" fill="none" stroke="{color}" stroke-width="1.3" stroke-linecap="round"/>'
+            )
+        if kind == "gear":
+            return (
+                f'<circle cx="{cx}" cy="{cy}" r="4.2" fill="none" stroke="{color}" stroke-width="1.5"/>'
+                f'<circle cx="{cx}" cy="{cy}" r="1.5" fill="{color}"/>'
+                f'<line x1="{cx}" y1="{cy-6.8}" x2="{cx}" y2="{cy-4.6}" stroke="{color}" stroke-width="1.5" stroke-linecap="round"/>'
+                f'<line x1="{cx}" y1="{cy+4.6}" x2="{cx}" y2="{cy+6.8}" stroke="{color}" stroke-width="1.5" stroke-linecap="round"/>'
+                f'<line x1="{cx-6.8}" y1="{cy}" x2="{cx-4.6}" y2="{cy}" stroke="{color}" stroke-width="1.5" stroke-linecap="round"/>'
+                f'<line x1="{cx+4.6}" y1="{cy}" x2="{cx+6.8}" y2="{cy}" stroke="{color}" stroke-width="1.5" stroke-linecap="round"/>'
+            )
+        if kind == "term":
+            return (
+                f'<rect x="{x+2}" y="{y+3}" width="14" height="12" rx="2" fill="none" stroke="{color}" stroke-width="1.45"/>'
+                f'<polyline points="{x+5.5},{y+7.5} {x+8},{y+9.5} {x+5.5},{y+11.5}" fill="none" stroke="{color}" stroke-width="1.4" stroke-linecap="round"/>'
+                f'<line x1="{x+9.5}" y1="{y+11.5}" x2="{x+12.5}" y2="{y+11.5}" stroke="{color}" stroke-width="1.4" stroke-linecap="round"/>'
+            )
+        if kind == "cube":
+            return (
+                f'<polygon points="{cx},{y+2} {x+16},{y+6} {x+16},{y+13} {cx},{y+16.5} {x+2},{y+13} {x+2},{y+6}" fill="none" stroke="{color}" stroke-width="1.4"/>'
+                f'<polyline points="{x+2},{y+6} {cx},{y+9.5} {x+16},{y+6}" fill="none" stroke="{color}" stroke-width="1.2"/>'
+                f'<line x1="{cx}" y1="{y+9.5}" x2="{cx}" y2="{y+16.5}" stroke="{color}" stroke-width="1.2"/>'
+            )
+        return (
+            f'<rect x="{x+3}" y="{y+2}" width="12" height="14" rx="1.8" fill="none" stroke="{color}" stroke-width="1.45"/>'
+            f'<line x1="{x+6}" y1="{y+7}" x2="{x+12}" y2="{y+7}" stroke="{color}" stroke-width="1.35" stroke-linecap="round"/>'
+            f'<line x1="{x+6}" y1="{y+10.5}" x2="{x+10}" y2="{y+10.5}" stroke="{color}" stroke-width="1.35" stroke-linecap="round"/>'
+        )
 
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vb_w} {vb_h}" '
-        f'style="display:block;width:100%;height:auto;border-radius:6px;border:1px solid #1e293b;background:#090a0d;">',
+        f'style="display:block;width:100%;height:auto;border-radius:7px;border:1px solid #1f2937;background:#090c11;">',
         "<defs>",
-        '<pattern id="dagGrid" width="24" height="24" patternUnits="userSpaceOnUse">'
-        '<path d="M 24 0 L 0 0 0 24" fill="none" stroke="rgba(255,255,255,0.05)" stroke-width="0.8"/></pattern>',
-        '<marker id="dagArr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
-        '<path d="M 0 1.2 L 10 5 L 0 8.8 z" fill="#ef4444"/></marker>',
+        '<pattern id="dagDots" width="22" height="22" patternUnits="userSpaceOnUse">'
+        '<circle cx="11" cy="11" r="0.85" fill="rgba(148,163,184,0.22)"/></pattern>',
         "</defs>",
-        f'<rect width="{vb_w}" height="{vb_h}" fill="#090a0d"/>',
-        f'<rect width="{vb_w}" height="{vb_h}" fill="url(#dagGrid)"/>',
-        # Header strip inside SVG
-        f'<text x="{pad_x}" y="22" font-family="DejaVu Sans Mono, monospace" font-size="10.5" font-weight="700" fill="#f8fafc">BEHAVIORAL EXECUTION DAG</text>',
-        f'<text x="{vb_w - pad_x}" y="22" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="8.5" fill="#94a3b8">{len(nodes)} of {len(raw_nodes)} nodes shown</text>',
-        f'<line x1="{pad_x}" y1="30" x2="{vb_w - pad_x}" y2="30" stroke="rgba(220,38,38,0.55)" stroke-width="1"/>',
+        f'<rect width="{vb_w}" height="{vb_h}" fill="#090c11"/>',
+        f'<rect width="{vb_w}" height="{vb_h}" fill="url(#dagDots)"/>',
     ]
 
-    # Sequential backbone connectors (clean, guaranteed legible even if raw edges are dense)
-    drawn_pairs = set()
-    for i in range(len(nodes) - 1):
-        x1, y1 = positions[i]
-        x2, y2 = positions[i + 1]
-        r1, r2 = i // cols, (i + 1) // cols
-        if r1 == r2:
-            if x2 > x1:
-                sx, sy, tx, ty = x1 + node_w, y1 + node_h / 2, x2, y2 + node_h / 2
-            else:
-                sx, sy, tx, ty = x1, y1 + node_h / 2, x2 + node_w, y2 + node_h / 2
-            parts.append(f'<line x1="{sx:.1f}" y1="{sy:.1f}" x2="{tx:.1f}" y2="{ty:.1f}" stroke="#ef4444" stroke-width="1.6" marker-end="url(#dagArr)"/>')
+    def _arrowhead(tx: float, ty: float, dx: float, dy: float, color: str) -> str:
+        """Explicit polygon arrowhead (avoids WeasyPrint <marker> origin bug)."""
+        ln = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / ln, dy / ln
+        px, py = -uy, ux
+        size = 7.5
+        w = 4.2
+        bx, by = tx - ux * size, ty - uy * size
+        p1 = f"{tx:.1f},{ty:.1f}"
+        p2 = f"{bx + px * w:.1f},{by + py * w:.1f}"
+        p3 = f"{bx - px * w:.1f},{by - py * w:.1f}"
+        return f'<polygon points="{p1} {p2} {p3}" fill="{color}"/>'
+
+    # Edges FIRST (dashed curved Beziers with explicit arrowheads + pill labels)
+    r_node = 26
+    for e in edges[:24]:
+        s_id, t_id = str(e.get("source")), str(e.get("target"))
+        x1, y1 = pos[s_id]
+        x2, y2 = pos[t_id]
+        dx = x2 - x1
+        dy = y2 - y1
+        dist = math.hypot(dx, dy) or 1.0
+        sx = x1 + (dx / dist) * (r_node + 2)
+        sy = y1 + (dy / dist) * (r_node + 2)
+        tx = x2 - (dx / dist) * (r_node + 4)
+        ty = y2 - (dy / dist) * (r_node + 4)
+
+        lbl = str(e.get("label") or "").strip().upper()
+        is_evade = any(k in lbl for k in ("PERSIST", "EVAD", "GUARD"))
+        ecolor = "#a78bfa" if is_evade else "#38bdf8"
+
+        if abs(dx) >= abs(dy) * 0.6:
+            cx1 = sx + (tx - sx) * 0.45
+            cy1 = sy
+            cx2 = sx + (tx - sx) * 0.55
+            cy2 = ty
+            dpath = f"M {sx:.1f} {sy:.1f} C {cx1:.1f} {cy1:.1f}, {cx2:.1f} {cy2:.1f}, {tx:.1f} {ty:.1f}"
+            tdx, tdy = tx - cx2, ty - cy2
+            mx, my = (sx + tx) / 2.0, (sy + ty) / 2.0
         else:
-            sx, sy, tx, ty = x1 + node_w / 2, y1 + node_h, x2 + node_w / 2, y2
-            parts.append(f'<line x1="{sx:.1f}" y1="{sy:.1f}" x2="{tx:.1f}" y2="{ty:.1f}" stroke="#ef4444" stroke-width="1.6" marker-end="url(#dagArr)"/>')
-        drawn_pairs.add((i, i + 1))
+            mx, my = (sx + tx) / 2.0, (sy + ty) / 2.0
+            dpath = f"M {sx:.1f} {sy:.1f} Q {mx + 12:.1f} {my:.1f} {tx:.1f} {ty:.1f}"
+            tdx, tdy = tx - (mx + 12), ty - my
 
-    # Extra non-sequential high-signal edges (subtle dashed slate, capped to avoid spaghetti)
-    extra_edges_drawn = 0
-    for e in raw_edges:
-        if extra_edges_drawn >= 4:
-            break
-        si = idx_by_id.get(str(e.get("source")))
-        ti = idx_by_id.get(str(e.get("target")))
-        if si is None or ti is None or si == ti or (si, ti) in drawn_pairs:
-            continue
-        x1, y1 = positions[si]
-        x2, y2 = positions[ti]
-        sx, sy = x1 + node_w / 2, y1 + node_h / 2
-        tx, ty = x2 + node_w / 2, y2 + node_h / 2
         parts.append(
-            f'<path d="M {sx:.1f} {sy:.1f} Q {(sx + tx) / 2:.1f} {min(sy, ty) - 18:.1f} {tx:.1f} {ty:.1f}" '
-            f'fill="none" stroke="rgba(148,163,184,0.32)" stroke-width="1" stroke-dasharray="4 3"/>'
+            f'<path d="{dpath}" fill="none" stroke="{ecolor}" stroke-opacity="0.82" '
+            f'stroke-width="1.55" stroke-dasharray="5 4"/>'
         )
-        drawn_pairs.add((si, ti))
-        extra_edges_drawn += 1
+        parts.append(_arrowhead(tx, ty, tdx, tdy, ecolor))
+        if lbl:
+            short_lbl = lbl[:14]
+            lw = max(38, len(short_lbl) * 4.5 + 10)
+            parts.append(
+                f'<rect x="{mx - lw/2:.1f}" y="{my - 7.5:.1f}" width="{lw:.1f}" height="14" rx="7" '
+                f'fill="#0f172a" stroke="{ecolor}" stroke-opacity="0.55" stroke-width="0.9"/>'
+                f'<text x="{mx:.1f}" y="{my + 2.2:.1f}" text-anchor="middle" '
+                f'font-family="DejaVu Sans Mono, monospace" font-size="6.1" font-weight="700" fill="#cbd5e1">{_h(short_lbl)}</text>'
+            )
 
-    # Nodes
-    for i, n in enumerate(nodes):
-        x, y = positions[i]
-        stage = str(n.get("stage") or "Analysis")
-        accent_c = _stage_color(stage)
-        label = str(n.get("label") or f"Node {i + 1}").strip()
-        if len(label) > 25:
-            label = label[:23] + ".."
-        sub = str(n.get("subtitle") or "").strip()
-        if len(sub) > 31:
-            sub = sub[:29] + ".."
-        mitre_list = (n.get("ttp") or {}).get("mitre") or []
-        mitre = str(mitre_list[0]) if mitre_list else ""
+    # Nodes ON TOP
+    for n in nodes:
+        nid = str(n.get("id"))
+        cx, cy = pos[nid]
+        shape, stroke, tint, icon_kind = _node_style(n)
+        risk = int(n.get("risk_score") or 0)
+        is_choke = bool(n.get("is_choke_point")) or (indeg.get(nid, 0) + outdeg.get(nid, 0) >= 3)
+        label = str(n.get("label") or nid).strip()
+        if len(label) > 22:
+            label = label[:20] + ".."
 
-        parts.append(f'<g>')
-        parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{node_w}" height="{node_h}" rx="7" fill="#121620" stroke="#263042" stroke-width="1.2"/>')
-        parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="4.5" height="{node_h}" rx="2" fill="{accent_c}"/>')
-        # Step number badge
-        parts.append(f'<circle cx="{x + 20:.1f}" cy="{y + 17:.1f}" r="8" fill="{accent_c}"/>')
-        parts.append(f'<text x="{x + 20:.1f}" y="{y + 20:.1f}" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="7.5" font-weight="700" fill="#ffffff">{i + 1}</text>')
-        # Stage text
-        parts.append(f'<text x="{x + 34:.1f}" y="{y + 20:.1f}" font-family="DejaVu Sans, sans-serif" font-size="7" font-weight="700" fill="{accent_c}">{_h(stage.upper()[:18])}</text>')
-        # Optional MITRE chip right-aligned
-        if mitre:
-            mw = max(36, len(mitre) * 5.2 + 8)
-            parts.append(f'<rect x="{x + node_w - mw - 7:.1f}" y="{y + 10:.1f}" width="{mw:.1f}" height="14" rx="3" fill="#1e293b"/>')
-            parts.append(f'<text x="{x + node_w - mw / 2 - 7:.1f}" y="{y + 19.5:.1f}" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="6.4" fill="#cbd5e1">{_h(mitre)}</text>')
-        # Title & subtitle
-        parts.append(f'<text x="{x + 13:.1f}" y="{y + 41:.1f}" font-family="DejaVu Sans, sans-serif" font-size="9.2" font-weight="700" fill="#f8fafc">{_h(label)}</text>')
-        parts.append(f'<text x="{x + 13:.1f}" y="{y + 56:.1f}" font-family="DejaVu Sans, sans-serif" font-size="7.2" fill="#94a3b8">{_h(sub or "-")}</text>')
-        parts.append("</g>")
+        # Outer subtle halo
+        if shape == "hex":
+            pts_o = " ".join(f"{cx + 30*math.cos(math.radians(60*k - 30)):.1f},{cy + 30*math.sin(math.radians(60*k - 30)):.1f}" for k in range(6))
+            pts_i = " ".join(f"{cx + 25*math.cos(math.radians(60*k - 30)):.1f},{cy + 25*math.sin(math.radians(60*k - 30)):.1f}" for k in range(6))
+            parts.append(f'<polygon points="{pts_o}" fill="{stroke}" fill-opacity="0.14"/>')
+            parts.append(f'<polygon points="{pts_i}" fill="{tint}" stroke="{stroke}" stroke-width="2.1"/>')
+        elif shape == "diamond":
+            d_o = f"{cx},{cy-31} {cx+31},{cy} {cx},{cy+31} {cx-31},{cy}"
+            d_i = f"{cx},{cy-25} {cx+25},{cy} {cx},{cy+25} {cx-25},{cy}"
+            parts.append(f'<polygon points="{d_o}" fill="{stroke}" fill-opacity="0.14"/>')
+            parts.append(f'<polygon points="{d_i}" fill="{tint}" stroke="{stroke}" stroke-width="2.1"/>')
+        else:
+            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="29" fill="{stroke}" fill-opacity="0.14"/>')
+            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="24" fill="{tint}" stroke="{stroke}" stroke-width="2.1"/>')
 
-    if extra_count > 0:
+        # Inner vector icon
+        parts.append(_icon_svg(icon_kind, cx, cy, "#f8fafc" if stroke != "#f59e0b" else "#fde68a"))
+
+        # Top-left CHOKE PT pill
+        if is_choke:
+            parts.append(
+                f'<rect x="{cx - 42:.1f}" y="{cy - 36:.1f}" width="44" height="14" rx="4" fill="#c2410c" stroke="#fb923c" stroke-width="0.7"/>'
+                f'<text x="{cx - 20:.1f}" y="{cy - 26.5:.1f}" text-anchor="middle" '
+                f'font-family="DejaVu Sans, sans-serif" font-size="6.1" font-weight="700" fill="#ffffff">CHOKE PT</text>'
+            )
+
+        # Top-right % badge
+        if risk > 0:
+            parts.append(
+                f'<rect x="{cx + 12:.1f}" y="{cy - 35:.1f}" width="26" height="13" rx="6.5" fill="#0f172a" stroke="{stroke}" stroke-width="1"/>'
+                f'<text x="{cx + 25:.1f}" y="{cy - 26.2:.1f}" text-anchor="middle" '
+                f'font-family="DejaVu Sans Mono, monospace" font-size="6.1" font-weight="700" fill="#f8fafc">{risk}%</text>'
+            )
+
+        # Centered label underneath node
         parts.append(
-            f'<text x="{vb_w / 2:.1f}" y="{vb_h - 12:.1f}" text-anchor="middle" '
-            f'font-family="DejaVu Sans, sans-serif" font-size="8" fill="#94a3b8">'
-            f'+ {extra_count} additional node(s) documented in Execution &amp; Behavioral Flow table below</text>'
+            f'<text x="{cx:.1f}" y="{cy + 40:.1f}" text-anchor="middle" '
+            f'font-family="DejaVu Sans, sans-serif" font-size="8.4" font-weight="700" fill="#f1f5f9">{_h(label)}</text>'
         )
 
     parts.append("</svg>")
