@@ -1240,6 +1240,56 @@ def get_artifact_correlations_endpoint(case_id: str) -> Dict[str, Any]:
     return correlate_artifact_cases(store, case_id)
 
 
+@app.post("/api/artifacts/{case_id}/enrich/dns", response_model=ArtifactFlowRecord, dependencies=[Depends(require_api_token), Depends(rate_limit_heavy)])
+async def enrich_artifact_dns_endpoint(case_id: str) -> ArtifactFlowRecord:
+    """Opt-in passive DNS lookup (A/AAAA/CNAME/NS via DoH) for extracted domains. Never contacts target HTTP hosts."""
+    from backend.analyzers.ioc_classifier import classify_ip_ioc
+    from backend.analyzers.passive_dns import (
+        extract_resolvable_domains,
+        filter_public_ipv4s,
+        resolve_domains_passive_dns,
+    )
+
+    store = get_store()
+    data = store.get_artifact_case(case_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Artifact case not found")
+    rec = ArtifactFlowRecord(**data)
+    domains = extract_resolvable_domains(rec.embedded_urls, limit=10)
+    dns_map = await resolve_domains_passive_dns(domains)
+
+    hm = dict(rec.header_meta or {})
+    hm["passive_dns"] = dns_map
+    rec.header_meta = hm
+
+    # Merge resolved public IPv4 addresses into embedded_ips and ioc_details
+    discovered_ips: List[str] = []
+    for entry in dns_map.values():
+        discovered_ips.extend(filter_public_ipv4s(entry.get("a") or []))
+    if discovered_ips:
+        rec.embedded_ips = list(dict.fromkeys((rec.embedded_ips or []) + discovered_ips))[:25]
+        ioc_det = dict(rec.ioc_details or {})
+        existing_ips = list(ioc_det.get("ips") or [])
+        existing_vals = {str(x.get("value") or "") for x in existing_ips if isinstance(x, dict)}
+        for ip in discovered_ips:
+            if ip not in existing_vals:
+                classified = classify_ip_ioc(ip)
+                classified["source"] = "passive_dns"
+                existing_ips.append(classified)
+                existing_vals.add(ip)
+        ioc_det["ips"] = existing_ips[:25]
+        rec.ioc_details = ioc_det
+
+    store.save_artifact_case(rec)
+    store.append_audit_log(
+        case_id=case_id,
+        actor="analyst",
+        action="artifact_passive_dns",
+        detail={"domains": list(dns_map.keys()), "resolved_ips": discovered_ips},
+    )
+    return rec
+
+
 @app.post("/api/artifacts/compare", dependencies=[Depends(require_api_token)])
 def compare_artifacts_endpoint(req: Dict[str, Any]) -> Dict[str, Any]:
     """Compare two analyzed artifact cases and return structured IOC/capability/risk deltas."""

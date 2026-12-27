@@ -49,7 +49,30 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
   const [traceText, setTraceText] = useState("");
   const [vmpBusy, setVmpBusy] = useState(false);
   const [vmpErr, setVmpErr] = useState("");
+  const [dnsBusy, setDnsBusy] = useState(false);
+  const [dnsErr, setDnsErr] = useState("");
   const [correlations, setCorrelations] = useState<Array<{ case_id: string; filename: string; risk_score: number; reasons: string[] }>>([]);
+
+  async function resolvePassiveDns() {
+    setDnsBusy(true);
+    setDnsErr("");
+    try {
+      const res = await apiFetch(`/api/artifacts/${encodeURIComponent(record.case_id)}/enrich/dns`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+        setDnsErr(typeof d.detail === "string" ? d.detail : `DNS lookup failed (${res.status})`);
+        return;
+      }
+      const updated: ArtifactFlowRecord = await res.json();
+      onRecordUpdated?.(updated);
+    } catch (err) {
+      setDnsErr(err instanceof Error ? err.message : "DNS lookup failed");
+    } finally {
+      setDnsBusy(false);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -228,8 +251,63 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
               {fmt}
             </button>
           ))}
+          {record.embedded_urls.length > 0 && (
+            <button
+              onClick={resolvePassiveDns}
+              disabled={dnsBusy}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-sky-950/50 border border-sky-700/60 hover:border-sky-400 text-sky-200 disabled:opacity-50"
+              title="Opt-in passive DNS lookup (A/AAAA/CNAME/NS via Cloudflare DoH). Never contacts target HTTP hosts."
+            >
+              {dnsBusy ? <CircleNotch className="w-3 h-3 animate-spin" /> : <Globe className="w-3 h-3" />}
+              <span>{dnsBusy ? "Resolving..." : "Resolve DNS"}</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {dnsErr && (
+        <div className="px-3 py-2 rounded bg-red-950/40 border border-red-800/60 text-[11px] font-mono-tech text-red-200">
+          {dnsErr}
+        </div>
+      )}
+
+      {/* Passive DNS Resolution Results (Opt-in DoH) */}
+      {(() => {
+        const pdns = (record.header_meta as Record<string, unknown> | undefined)?.passive_dns as
+          | Record<string, { a?: string[]; aaaa?: string[]; cname?: string[]; ns?: string[]; provider?: string }>
+          | undefined;
+        const entries = pdns ? Object.entries(pdns) : [];
+        if (entries.length === 0) return null;
+        return (
+          <section className="bg-[#0F131C] border border-sky-800/50 rounded-lg p-3.5 space-y-2">
+            <div className="text-[11px] font-mono-tech uppercase text-sky-300 flex items-center justify-between">
+              <span>Passive DNS Resolution ({entries.length})</span>
+              <span className="text-[10px] text-slate-400 normal-case">Read-only DoH (no HTTP contact)</span>
+            </div>
+            <div className="space-y-1.5">
+              {entries.map(([dom, info]) => (
+                <div key={dom} className="px-3 py-2 rounded bg-[#090C11] border border-white/[0.06] text-[11px] font-mono-tech space-y-0.5">
+                  <div className="text-slate-100">
+                    {defanged ? defangLocal(dom) : dom}
+                    {info.provider ? <span className="ml-2 text-[9.5px] text-slate-500">via {info.provider}</span> : null}
+                  </div>
+                  {(info.a?.length || 0) > 0 && (
+                    <div className="text-amber-300">
+                      A: {info.a!.map((ip) => (defanged ? defangLocal(ip) : ip)).join(", ")}
+                    </div>
+                  )}
+                  {(info.cname?.length || 0) > 0 && (
+                    <div className="text-slate-300">CNAME: {info.cname!.join(", ")}</div>
+                  )}
+                  {(info.ns?.length || 0) > 0 && (
+                    <div className="text-slate-400">NS: {info.ns!.join(", ")}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Cross-Case Campaign Correlation */}
       {correlations.length > 0 && (
