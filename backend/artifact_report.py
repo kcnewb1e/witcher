@@ -333,6 +333,156 @@ def _svg_pie_chart(rec: Dict[str, Any]) -> str:
     )
 
 
+def _svg_flow_dag(rec: Dict[str, Any]) -> str:
+    """Render a crisp, proportional vector SVG DAG flow diagram on an obsidian grid.
+
+    Never squishes aspect ratio: viewBox height scales dynamically with the number of rows.
+    """
+    graph = rec.get("flow_graph") or {}
+    raw_nodes = list(graph.get("nodes") or [])
+    raw_edges = list(graph.get("edges") or [])
+    if not raw_nodes:
+        return ""
+
+    max_nodes = 12
+    nodes = raw_nodes[:max_nodes]
+    extra_count = max(0, len(raw_nodes) - max_nodes)
+    idx_by_id = {str(n.get("id")): i for i, n in enumerate(nodes)}
+
+    # 3 columns snake/grid layout keeps every node wide and legible on A4 portrait
+    cols = 3
+    node_w = 212
+    node_h = 68
+    gap_x = 34
+    gap_y = 32
+    pad_x = 24
+    pad_t = 40
+    pad_b = 26 if not extra_count else 38
+
+    n_rows = (len(nodes) + cols - 1) // cols
+    vb_w = pad_x * 2 + cols * node_w + (cols - 1) * gap_x
+    vb_h = pad_t + n_rows * node_h + (n_rows - 1) * gap_y + pad_b
+
+    def _stage_color(stage: str) -> str:
+        s = (stage or "").lower()
+        if "exfil" in s or "c2" in s or "impact" in s:
+            return "#dc2626"  # Crimson
+        if "persist" in s or "evasion" in s or "defense" in s:
+            return "#d97706"  # Amber
+        if "initial" in s or "entry" in s or "exec" in s:
+            return "#38bdf8"  # Cyan
+        if "lateral" in s or "priv" in s:
+            return "#a78bfa"  # Violet
+        return "#64748b"      # Slate
+
+    positions: Dict[int, tuple[float, float]] = {}
+    for i in range(len(nodes)):
+        r = i // cols
+        c = i % cols
+        # Snake ordering on odd rows for natural left-to-right-to-down flow
+        if r % 2 == 1:
+            c = (cols - 1) - c
+        x = pad_x + c * (node_w + gap_x)
+        y = pad_t + r * (node_h + gap_y)
+        positions[i] = (x, y)
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {vb_w} {vb_h}" '
+        f'style="display:block;width:100%;height:auto;border-radius:6px;border:1px solid #1e293b;background:#090a0d;">',
+        "<defs>",
+        '<pattern id="dagGrid" width="24" height="24" patternUnits="userSpaceOnUse">'
+        '<path d="M 24 0 L 0 0 0 24" fill="none" stroke="rgba(255,255,255,0.05)" stroke-width="0.8"/></pattern>',
+        '<marker id="dagArr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
+        '<path d="M 0 1.2 L 10 5 L 0 8.8 z" fill="#ef4444"/></marker>',
+        "</defs>",
+        f'<rect width="{vb_w}" height="{vb_h}" fill="#090a0d"/>',
+        f'<rect width="{vb_w}" height="{vb_h}" fill="url(#dagGrid)"/>',
+        # Header strip inside SVG
+        f'<text x="{pad_x}" y="22" font-family="DejaVu Sans Mono, monospace" font-size="10.5" font-weight="700" fill="#f8fafc">BEHAVIORAL EXECUTION DAG</text>',
+        f'<text x="{vb_w - pad_x}" y="22" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="8.5" fill="#94a3b8">{len(nodes)} of {len(raw_nodes)} nodes shown</text>',
+        f'<line x1="{pad_x}" y1="30" x2="{vb_w - pad_x}" y2="30" stroke="rgba(220,38,38,0.55)" stroke-width="1"/>',
+    ]
+
+    # Sequential backbone connectors (clean, guaranteed legible even if raw edges are dense)
+    drawn_pairs = set()
+    for i in range(len(nodes) - 1):
+        x1, y1 = positions[i]
+        x2, y2 = positions[i + 1]
+        r1, r2 = i // cols, (i + 1) // cols
+        if r1 == r2:
+            if x2 > x1:
+                sx, sy, tx, ty = x1 + node_w, y1 + node_h / 2, x2, y2 + node_h / 2
+            else:
+                sx, sy, tx, ty = x1, y1 + node_h / 2, x2 + node_w, y2 + node_h / 2
+            parts.append(f'<line x1="{sx:.1f}" y1="{sy:.1f}" x2="{tx:.1f}" y2="{ty:.1f}" stroke="#ef4444" stroke-width="1.6" marker-end="url(#dagArr)"/>')
+        else:
+            sx, sy, tx, ty = x1 + node_w / 2, y1 + node_h, x2 + node_w / 2, y2
+            parts.append(f'<line x1="{sx:.1f}" y1="{sy:.1f}" x2="{tx:.1f}" y2="{ty:.1f}" stroke="#ef4444" stroke-width="1.6" marker-end="url(#dagArr)"/>')
+        drawn_pairs.add((i, i + 1))
+
+    # Extra non-sequential high-signal edges (subtle dashed slate, capped to avoid spaghetti)
+    extra_edges_drawn = 0
+    for e in raw_edges:
+        if extra_edges_drawn >= 4:
+            break
+        si = idx_by_id.get(str(e.get("source")))
+        ti = idx_by_id.get(str(e.get("target")))
+        if si is None or ti is None or si == ti or (si, ti) in drawn_pairs:
+            continue
+        x1, y1 = positions[si]
+        x2, y2 = positions[ti]
+        sx, sy = x1 + node_w / 2, y1 + node_h / 2
+        tx, ty = x2 + node_w / 2, y2 + node_h / 2
+        parts.append(
+            f'<path d="M {sx:.1f} {sy:.1f} Q {(sx + tx) / 2:.1f} {min(sy, ty) - 18:.1f} {tx:.1f} {ty:.1f}" '
+            f'fill="none" stroke="rgba(148,163,184,0.32)" stroke-width="1" stroke-dasharray="4 3"/>'
+        )
+        drawn_pairs.add((si, ti))
+        extra_edges_drawn += 1
+
+    # Nodes
+    for i, n in enumerate(nodes):
+        x, y = positions[i]
+        stage = str(n.get("stage") or "Analysis")
+        accent_c = _stage_color(stage)
+        label = str(n.get("label") or f"Node {i + 1}").strip()
+        if len(label) > 25:
+            label = label[:23] + ".."
+        sub = str(n.get("subtitle") or "").strip()
+        if len(sub) > 31:
+            sub = sub[:29] + ".."
+        mitre_list = (n.get("ttp") or {}).get("mitre") or []
+        mitre = str(mitre_list[0]) if mitre_list else ""
+
+        parts.append(f'<g>')
+        parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{node_w}" height="{node_h}" rx="7" fill="#121620" stroke="#263042" stroke-width="1.2"/>')
+        parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="4.5" height="{node_h}" rx="2" fill="{accent_c}"/>')
+        # Step number badge
+        parts.append(f'<circle cx="{x + 20:.1f}" cy="{y + 17:.1f}" r="8" fill="{accent_c}"/>')
+        parts.append(f'<text x="{x + 20:.1f}" y="{y + 20:.1f}" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="7.5" font-weight="700" fill="#ffffff">{i + 1}</text>')
+        # Stage text
+        parts.append(f'<text x="{x + 34:.1f}" y="{y + 20:.1f}" font-family="DejaVu Sans, sans-serif" font-size="7" font-weight="700" fill="{accent_c}">{_h(stage.upper()[:18])}</text>')
+        # Optional MITRE chip right-aligned
+        if mitre:
+            mw = max(36, len(mitre) * 5.2 + 8)
+            parts.append(f'<rect x="{x + node_w - mw - 7:.1f}" y="{y + 10:.1f}" width="{mw:.1f}" height="14" rx="3" fill="#1e293b"/>')
+            parts.append(f'<text x="{x + node_w - mw / 2 - 7:.1f}" y="{y + 19.5:.1f}" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="6.4" fill="#cbd5e1">{_h(mitre)}</text>')
+        # Title & subtitle
+        parts.append(f'<text x="{x + 13:.1f}" y="{y + 41:.1f}" font-family="DejaVu Sans, sans-serif" font-size="9.2" font-weight="700" fill="#f8fafc">{_h(label)}</text>')
+        parts.append(f'<text x="{x + 13:.1f}" y="{y + 56:.1f}" font-family="DejaVu Sans, sans-serif" font-size="7.2" fill="#94a3b8">{_h(sub or "-")}</text>')
+        parts.append("</g>")
+
+    if extra_count > 0:
+        parts.append(
+            f'<text x="{vb_w / 2:.1f}" y="{vb_h - 12:.1f}" text-anchor="middle" '
+            f'font-family="DejaVu Sans, sans-serif" font-size="8" fill="#94a3b8">'
+            f'+ {extra_count} additional node(s) documented in Execution &amp; Behavioral Flow table below</text>'
+        )
+
+    parts.append("</svg>")
+    return "".join(parts)
+
+
 def generate_artifact_html(rec: Dict[str, Any]) -> str:
     coc = _compute_chain_of_custody(rec)
     score = int(rec.get("risk_score") or 0)
@@ -381,6 +531,7 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
 
     bar_svg = _svg_bar_chart(rec.get("sections") or [], overall_ent)
     pie_html = _svg_pie_chart(rec)
+    dag_svg = _svg_flow_dag(rec)
 
     nodes = (rec.get("flow_graph") or {}).get("nodes") or []
     flow_rows = "".join(
@@ -786,6 +937,7 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
   .coc {{ background: #fdf2f2; border: 1px solid #fecaca; border-left: 4px solid #dc2626; border-radius: 4px; padding: 10px 12px; font-size: 7.5pt; break-inside: avoid; }}
   .coc-row {{ margin-bottom: 4px; word-break: break-all; }}
   .coc-k {{ color: #7f1d1d; font-size: 6.6pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; display: inline-block; min-width: 112px; }}
+  .dag-box {{ margin: 6px 0 14px 0; break-inside: avoid; }}
   .yara-wrap {{ background: #090a0d; color: #e2e8f0; border-left: 4px solid #dc2626; border-radius: 5px; padding: 10px 12px; font-family: DejaVu Sans Mono, monospace; font-size: 6.8pt; white-space: pre-wrap; word-break: break-word; break-inside: avoid; }}
 </style>
 </head>
@@ -866,6 +1018,8 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
       </div>
       <span class="run-meta">Case {_h(coc['case_id'])} &middot; {score}/100 ({_h(verdict_short)})</span>
     </div>
+
+    {"<h2><span class='sec-num'>00.</span> Behavioral Flow Graph (DAG)</h2><div class='dag-box'>" + dag_svg + "</div>" if dag_svg else ""}
 
     {"<h2><span class='sec-num'>01.</span> Execution &amp; Behavioral Flow</h2><table><thead><tr><th style='width:5%'>#</th><th style='width:18%'>Stage</th><th style='width:24%'>Node</th><th style='width:37%'>Detail</th><th style='width:16%'>MITRE</th></tr></thead><tbody>" + flow_rows + "</tbody></table>" if flow_rows else ""}
 
