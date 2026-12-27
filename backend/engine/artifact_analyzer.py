@@ -220,10 +220,10 @@ def _scan_embedded_templates_and_obf(
         findings.append("Embedded XMRig config.json template (${poolUrl}/${userWallet} injected at runtime)")
         _add_cap("xmrig_config_template", "impact", "high", "Embedded XMRig RandomX cryptominer configuration template", "T1496")
 
-    # 3. TeamCity / JetBrains XStream Deserialization RCE template
+    # 3. TeamCity / JetBrains XStream Deserialization RCE template (CVE-2026-63077)
     if b"HSQLMetadataStorage_-SchemaMismatchException" in raw:
-        findings.append("TeamCity/JetBrains XStream deserialization RCE XML template (HSQLDB)")
-        _add_cap("teamcity_xstream_rce", "exploit", "critical", "Embedded JetBrains TeamCity XStream deserialization exploit payload", "T1190")
+        findings.append("TeamCity/JetBrains XStream deserialization RCE XML template (CVE-2026-63077, HSQLDB/.jspws)")
+        _add_cap("teamcity_xstream_rce", "exploit", "critical", "JetBrains TeamCity XStream deserialization RCE payload (CVE-2026-63077)", "T1190")
 
     # 4. AWS EC2 DescribeInstances lateral-movement recon
     if b"ec2DescribeInstancesResponse" in raw or (b'xml:"instancesSet>item"' in raw and b'xml:"privateIpAddress"' in raw):
