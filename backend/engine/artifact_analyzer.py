@@ -74,7 +74,7 @@ from backend.engine.models import EvidenceRef, GraphEdge, GraphNode, KillChainSt
 from backend.storage import WitcherStore
 from .threat_intel import _load_intel_config, analyze_domain_passive, classify_ip_scope
 
-MAX_ARTIFACT_BYTES = int(os.getenv("WITCHER_MAX_ARTIFACT_BYTES", str(15 * 1024 * 1024)))
+MAX_ARTIFACT_BYTES = int(os.getenv("WITCHER_MAX_ARTIFACT_BYTES", str(50 * 1024 * 1024)))
 
 _ASCII_STR_RE = re.compile(rb"[\x20-\x7e]{6,180}")
 _UTF16_STR_RE = re.compile(rb"(?:[\x20-\x7e]\x00){6,120}")

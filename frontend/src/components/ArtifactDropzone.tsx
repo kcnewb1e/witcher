@@ -160,7 +160,7 @@ export function ArtifactDropzone({ onAnalyzed, compact = false, onCancel }: Prop
                 <FileArrowUp weight="duotone" className="w-9 h-9 text-sky-400 mx-auto" />
                 <div className="text-sm font-medium text-slate-200">Tarik &amp; lepas 1 file di sini, atau klik untuk memilih</div>
                 <div className="text-[11px] font-mono-tech text-slate-500">
-                  Max 15 MB | Deteksi magic bytes otomatis (tidak bergantung ekstensi)
+                  Max 50 MB | Deteksi magic bytes otomatis (tidak bergantung ekstensi)
                 </div>
               </div>
             )}

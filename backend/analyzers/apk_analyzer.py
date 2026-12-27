@@ -385,7 +385,7 @@ def _summarize_decrypted_stage2(stage2_raw: bytes, method_desc: str, source_entr
             infos = z2.infolist()[:_MAX_ZIP_ENTRIES]
             out["entry_count"] = len(infos)
             # If this is a Vault ZIP wrapping payload/*.apk, inspect the nested APK too
-            nested_apks = [i for i in infos if i.filename.lower().endswith(".apk") and i.file_size <= 25 * 1024 * 1024]
+            nested_apks = [i for i in infos if i.filename.lower().endswith(".apk") and i.file_size <= 50 * 1024 * 1024]
             extra_cfg_parts: List[str] = []
             for cfg_name in ("vault-config.json", "assets/config.json"):
                 if any(i.filename == cfg_name for i in infos):
@@ -856,7 +856,7 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
                 # Try generic AES-256 OR CRLX/SVLT vault decryption
                 decrypted_summary: Optional[Dict[str, Any]] = None
                 decrypted_method = ""
-                if a_info.file_size <= 25 * 1024 * 1024:
+                if a_info.file_size <= 50 * 1024 * 1024:
                     try:
                         full_enc = zf.read(a_info.filename)
                         dec_res = None

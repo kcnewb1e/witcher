@@ -79,7 +79,7 @@ def _parse_java_byte_array(raw_list: str) -> List[int]:
 def carve_png_trailers(
     zf: zipfile.ZipFile,
     min_trailer_bytes: int = 1024,
-    max_file_bytes: int = 25 * 1024 * 1024,
+    max_file_bytes: int = 50 * 1024 * 1024,
     max_results: int = 8,
 ) -> List[Dict[str, Any]]:
     """Detect bytes appended after PNG IEND marker (uses rfind to survive malformed chunks)."""
