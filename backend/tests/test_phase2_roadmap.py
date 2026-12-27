@@ -82,12 +82,25 @@ def test_detection_exporter_suricata_sigma_stix() -> None:
     assert "195.160.221.203" in suri
     assert "CVE-2026-63077" in suri
     assert "/b.gif?e=" in suri
+    assert "flow:to_server,established;" in suri
+    assert "command-and-control" not in suri
+    assert "social-engineering" not in suri
+
+    import yaml
 
     sigma, sig_ct, sig_ext = export_detections(rec, "sigma")
     assert sig_ext == "yml"
-    assert "DestinationHostname|endswith:" in sigma
-    assert "attack.t1190" in sigma
-    assert "level: critical" in sigma
+    docs = list(yaml.safe_load_all(sigma))
+    assert len(docs) == 2
+    proc_doc, net_doc = docs[0], docs[1]
+    assert proc_doc["logsource"]["category"] == "process_creation"
+    assert "DestinationHostname|endswith" not in json.dumps(proc_doc["detection"])
+    assert net_doc["logsource"]["category"] == "network_connection"
+    assert "DestinationHostname|endswith" in json.dumps(net_doc["detection"])
+    assert "DestinationIp" in json.dumps(net_doc["detection"])
+    assert "-" in str(proc_doc["date"])
+    assert "attack.t1190" in proc_doc["tags"]
+    assert proc_doc["level"] == "critical"
 
     stix_raw, st_ct, st_ext = export_detections(rec, "stix")
     assert st_ext == "stix.json"
@@ -95,6 +108,11 @@ def test_detection_exporter_suricata_sigma_stix() -> None:
     assert bundle["type"] == "bundle"
     types = {o["type"] for o in bundle["objects"]}
     assert {"malware", "indicator", "relationship"}.issubset(types)
+    rels = [o for o in bundle["objects"] if o["type"] == "relationship"]
+    assert len(rels) == 3  # sha256 + domain + ip
+    assert all(r["relationship_type"] == "indicates" for r in rels)
+    assert all(r["source_ref"].startswith("indicator--") for r in rels)
+    assert all(r["target_ref"].startswith("malware--") for r in rels)
 
 
 def test_cross_case_correlation_and_compare(tmp_path: Path) -> None:

@@ -38,7 +38,7 @@ def _clean_ips(rec: ArtifactFlowRecord) -> List[str]:
 
 
 def build_suricata_rules(rec: ArtifactFlowRecord) -> str:
-    """Generate copy-paste Suricata rules for recovered domains, IPs, and exploit indicators."""
+    """Generate Suricata 6/7-compliant rules using only standard classification.config classtypes."""
     sid_base = 9100000 + (int(rec.sha256[:4], 16) % 80000) * 10
     lines: List[str] = [
         f"# Witcher Suricata Rules for {rec.case_id} ({rec.filename})",
@@ -49,35 +49,35 @@ def build_suricata_rules(rec: ArtifactFlowRecord) -> str:
         idx += 1
         lines.append(
             f'alert tls any any -> any any (msg:"WITCHER {rec.case_id} TLS SNI {host}"; '
-            f'tls.sni; content:"{host}"; nocase; endswith; '
+            f'flow:to_server,established; tls.sni; content:"{host}"; nocase; endswith; '
             f'classtype:trojan-activity; sid:{sid_base + idx}; rev:1;)'
         )
         idx += 1
         lines.append(
             f'alert http any any -> any any (msg:"WITCHER {rec.case_id} HTTP Host {host}"; '
-            f'http.host; content:"{host}"; nocase; '
+            f'flow:to_server,established; http.host; content:"{host}"; nocase; '
             f'classtype:trojan-activity; sid:{sid_base + idx}; rev:1;)'
         )
     for ip in _clean_ips(rec)[:15]:
         idx += 1
         lines.append(
             f'alert ip any any -> {ip} any (msg:"WITCHER {rec.case_id} Outbound IP {ip}"; '
-            f'classtype:command-and-control; sid:{sid_base + idx}; rev:1;)'
+            f'classtype:trojan-activity; sid:{sid_base + idx}; rev:1;)'
         )
     caps = {c.indicator for c in (rec.capabilities or [])}
     if "teamcity_xstream_rce" in caps:
         idx += 1
         lines.append(
             f'alert http any any -> any any (msg:"WITCHER {rec.case_id} TeamCity CVE-2026-63077 Attempt"; '
-            f'http.uri; content:"/app/agents/v1/commands/error"; '
+            f'flow:to_server,established; http.uri; content:"/app/agents/v1/commands/error"; '
             f'classtype:attempted-admin; sid:{sid_base + idx}; rev:1;)'
         )
     if "clickfix_lure" in caps:
         idx += 1
         lines.append(
             f'alert http any any -> any any (msg:"WITCHER {rec.case_id} ClickFix Beacon"; '
-            f'http.uri; content:"/b.gif?e="; '
-            f'classtype:social-engineering; sid:{sid_base + idx}; rev:1;)'
+            f'flow:to_server,established; http.uri; content:"/b.gif?e="; '
+            f'classtype:trojan-activity; sid:{sid_base + idx}; rev:1;)'
         )
     if idx == 0:
         lines.append("# No routable network indicators or signatured exploit URIs found.")
@@ -85,18 +85,20 @@ def build_suricata_rules(rec: ArtifactFlowRecord) -> str:
 
 
 def build_sigma_rule(rec: ArtifactFlowRecord) -> str:
-    """Generate a Sigma YAML detection rule from artifact hashes, capabilities, and hosts."""
-    rule_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"witcher:{rec.sha256}"))
-    date_str = datetime.now(timezone.utc).strftime("%Y/%m/%d")
+    """Generate strict Sigma 2.x multi-document YAML separated by logsource category.
+
+    Never mixes process_creation fields (Hashes/CommandLine) with network_connection
+    fields (DestinationHostname/DestinationIp) in the same rule.
+    """
+    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     hosts = _extract_hosts(rec)[:10]
+    ips = _clean_ips(rec)[:10]
     caps = {c.indicator for c in (rec.capabilities or [])}
     cmd_terms: List[str] = []
     if "xmrig_config_template" in caps:
         cmd_terms.extend(["--donate-level", "randomx"])
     if "nodejs_dropper_template" in caps:
         cmd_terms.extend(["onenote_", "linux_amd64_"])
-    if "clickfix_lure" in caps:
-        cmd_terms.append("/b.gif?e=")
 
     tags = ["attack.execution"]
     for c in rec.capabilities or []:
@@ -106,46 +108,86 @@ def build_sigma_rule(rec: ArtifactFlowRecord) -> str:
                 tags.append(tag)
 
     level = "critical" if rec.risk_score >= 85 else ("high" if rec.risk_score >= 60 else "medium")
-    lines: List[str] = [
-        f"title: Witcher Detection - {rec.case_id} ({rec.file_kind})",
-        f"id: {rule_id}",
+    docs: List[str] = []
+
+    # Rule 1: process_creation (hash + real CLI terms only)
+    proc_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"witcher:sigma:proc:{rec.sha256}"))
+    proc_lines: List[str] = [
+        f"title: Witcher Process Detection - {rec.case_id} ({rec.file_kind})",
+        f"id: {proc_id}",
         "status: experimental",
-        f"description: Auto-generated Sigma rule for {rec.filename} (SHA256 {rec.sha256})",
+        f"description: Auto-generated Sigma process rule for {rec.filename} (SHA256 {rec.sha256})",
         "author: Witcher Artifact Flow",
         f"date: {date_str}",
         "tags:",
     ]
-    for t in tags[:10]:
-        lines.append(f"  - {t}")
-    lines.extend([
+    proc_lines.extend(f"  - {t}" for t in tags[:10])
+    proc_lines.extend([
         "logsource:",
-        "  category: process_creation" if cmd_terms or not hosts else "  category: network_connection",
+        "  category: process_creation",
         "detection:",
         "  selection_hash:",
         f"    Hashes|contains: '{rec.sha256}'",
     ])
-    cond_parts = ["selection_hash"]
-    if hosts:
-        lines.append("  selection_net:")
-        lines.append("    DestinationHostname|endswith:")
-        for h in hosts:
-            lines.append(f"      - '{h}'")
-        cond_parts.append("selection_net")
+    proc_cond = ["selection_hash"]
     if cmd_terms:
-        lines.append("  selection_cmd:")
-        lines.append("    CommandLine|contains:")
-        for term in cmd_terms:
-            lines.append(f"      - '{term}'")
-        cond_parts.append("selection_cmd")
-    lines.append(f"  condition: {' or '.join(cond_parts)}")
-    lines.append(f"level: {level}")
-    return "\n".join(lines) + "\n"
+        proc_lines.append("  selection_cmd:")
+        proc_lines.append("    CommandLine|contains:")
+        proc_lines.extend(f"      - '{term}'" for term in cmd_terms)
+        proc_cond.append("selection_cmd")
+    proc_lines.extend([
+        f"  condition: {' or '.join(proc_cond)}",
+        "falsepositives:",
+        "  - Unknown",
+        f"level: {level}",
+    ])
+    docs.append("\n".join(proc_lines))
+
+    # Rule 2: network_connection (hostnames/IPs only, valid per Sigma schema)
+    if hosts or ips:
+        net_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"witcher:sigma:net:{rec.sha256}"))
+        net_lines: List[str] = [
+            f"title: Witcher Network Detection - {rec.case_id} ({rec.file_kind})",
+            f"id: {net_id}",
+            "status: experimental",
+            f"description: Auto-generated Sigma network rule for {rec.filename} (SHA256 {rec.sha256})",
+            "author: Witcher Artifact Flow",
+            f"date: {date_str}",
+            "tags:",
+        ]
+        net_lines.extend(f"  - {t}" for t in tags[:10])
+        net_lines.extend([
+            "logsource:",
+            "  category: network_connection",
+            "detection:",
+        ])
+        net_cond: List[str] = []
+        if hosts:
+            net_lines.append("  selection_host:")
+            net_lines.append("    DestinationHostname|endswith:")
+            net_lines.extend(f"      - '{h}'" for h in hosts)
+            net_cond.append("selection_host")
+        if ips:
+            net_lines.append("  selection_ip:")
+            net_lines.append("    DestinationIp:")
+            net_lines.extend(f"      - '{ip}'" for ip in ips)
+            net_cond.append("selection_ip")
+        net_lines.extend([
+            f"  condition: {' or '.join(net_cond)}",
+            "falsepositives:",
+            "  - Unknown",
+            f"level: {level}",
+        ])
+        docs.append("\n".join(net_lines))
+
+    return "\n---\n".join(docs) + "\n"
 
 
 def build_stix_bundle(rec: ArtifactFlowRecord) -> str:
-    """Generate a STIX 2.1 JSON bundle containing malware, indicator, and relationship objects."""
+    """Generate a strict STIX 2.1 JSON bundle with valid indicator -> indicates -> malware relationships."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     malware_id = f"malware--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:mal:{rec.sha256}')}"
+    hash_ind_id = f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:sha:{rec.sha256}')}"
     objects: List[Dict[str, Any]] = [
         {
             "type": "malware",
@@ -155,18 +197,30 @@ def build_stix_bundle(rec: ArtifactFlowRecord) -> str:
             "modified": now,
             "name": f"{rec.case_id}:{rec.filename}",
             "is_family": False,
+            "malware_types": ["unknown"],
             "description": (rec.what_is_it or rec.file_kind)[:500],
         },
         {
             "type": "indicator",
             "spec_version": "2.1",
-            "id": f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:sha:{rec.sha256}')}",
+            "id": hash_ind_id,
             "created": now,
             "modified": now,
             "name": f"File SHA-256 ({rec.case_id})",
+            "indicator_types": ["malicious-activity"],
             "pattern_type": "stix",
             "pattern": f"[file:hashes.'SHA-256' = '{rec.sha256}']",
             "valid_from": now,
+        },
+        {
+            "type": "relationship",
+            "spec_version": "2.1",
+            "id": f"relationship--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:rel:sha:{rec.sha256}')}",
+            "created": now,
+            "modified": now,
+            "relationship_type": "indicates",
+            "source_ref": hash_ind_id,
+            "target_ref": malware_id,
         },
     ]
     for host in _extract_hosts(rec)[:15]:
@@ -178,6 +232,7 @@ def build_stix_bundle(rec: ArtifactFlowRecord) -> str:
             "created": now,
             "modified": now,
             "name": f"Domain {host}",
+            "indicator_types": ["malicious-activity"],
             "pattern_type": "stix",
             "pattern": f"[domain-name:value = '{host}']",
             "valid_from": now,
@@ -185,12 +240,12 @@ def build_stix_bundle(rec: ArtifactFlowRecord) -> str:
         objects.append({
             "type": "relationship",
             "spec_version": "2.1",
-            "id": f"relationship--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:rel:{rec.sha256}:{host}')}",
+            "id": f"relationship--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:rel:dom:{rec.sha256}:{host}')}",
             "created": now,
             "modified": now,
-            "relationship_type": "communicates-with",
-            "source_ref": malware_id,
-            "target_ref": ind_id,
+            "relationship_type": "indicates",
+            "source_ref": ind_id,
+            "target_ref": malware_id,
         })
     for ip in _clean_ips(rec)[:15]:
         ind_id = f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:ip:{rec.case_id}:{ip}')}"
@@ -201,9 +256,20 @@ def build_stix_bundle(rec: ArtifactFlowRecord) -> str:
             "created": now,
             "modified": now,
             "name": f"IPv4 {ip}",
+            "indicator_types": ["malicious-activity"],
             "pattern_type": "stix",
             "pattern": f"[ipv4-addr:value = '{ip}']",
             "valid_from": now,
+        })
+        objects.append({
+            "type": "relationship",
+            "spec_version": "2.1",
+            "id": f"relationship--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:rel:ip:{rec.sha256}:{ip}')}",
+            "created": now,
+            "modified": now,
+            "relationship_type": "indicates",
+            "source_ref": ind_id,
+            "target_ref": malware_id,
         })
     bundle = {
         "type": "bundle",
