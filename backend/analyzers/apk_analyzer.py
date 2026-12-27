@@ -272,6 +272,77 @@ def _try_decrypt_crlx_svlt(enc: bytes, zf: zipfile.ZipFile) -> Optional[Tuple[by
     return None
 
 
+def _find_dexdump() -> Optional[str]:
+    import shutil
+
+    found = shutil.which("dexdump")
+    if found:
+        return found
+    sdk_root = pathlib.Path.home() / "Library" / "Android" / "sdk" / "build-tools"
+    if sdk_root.exists():
+        for cand in sorted(sdk_root.glob("*/dexdump"), reverse=True):
+            if cand.exists():
+                return str(cand)
+    return None
+
+
+def _extract_dexdump_fallback_intel(zf: zipfile.ZipFile, dex_entries: List[zipfile.ZipInfo]) -> Optional[Dict[str, Any]]:
+    """Fallback to Android SDK dexdump -d when jadx fails on anti-decompiler skip-offset tricks."""
+    import tempfile
+
+    dd = _find_dexdump()
+    if not dd:
+        return None
+    small_dex = [d for d in sorted(dex_entries, key=lambda x: x.file_size) if 0 < d.file_size <= 2 * 1024 * 1024][:1]
+    if not small_dex:
+        return None
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="witcher_dd_") as tmpdir:
+            dex_path = pathlib.Path(tmpdir) / pathlib.PurePosixPath(small_dex[0].filename).name
+            dex_path.write_bytes(zf.read(small_dex[0].filename))
+            proc = subprocess.run([dd, "-d", str(dex_path)], capture_output=True, timeout=15)
+            out = proc.stdout.decode("utf-8", errors="ignore")
+            if not out:
+                return None
+
+            short_strings: List[str] = []
+            ops: List[str] = []
+            in_m = ""
+            for ln in out.splitlines():
+                mm = re.search(r"name\s+:\s+'([^']+)'", ln)
+                if mm and not re.match(r"^[A-Za-z0-9]{20,}$", mm.group(1)):
+                    in_m = mm.group(1)
+                if "const-string" in ln:
+                    sm = re.search(r'const-string [^,]+, "([^"]{1,90})"', ln)
+                    if sm:
+                        val = sm.group(1)
+                        if not re.match(r"^[A-Za-z0-9]{28,}$", val) and val not in short_strings:
+                            short_strings.append(f"[{in_m}] {val}" if in_m else val)
+                elif any(k in ln for k in ("xor-int/lit", "add-int/lit", "GZIPInputStream", "Inflater", "InMemoryDexClassLoader", "DexClassLoader", "AssetManager;.open", "Cipher;.getInstance", "SecretKeySpec")):
+                    if "|" in ln:
+                        op = ln.strip().split("|", 1)[1].strip()
+                        if len(ops) < 28:
+                            ops.append(f"[{in_m}] {op}" if in_m else op)
+
+            if not ops and not short_strings:
+                return None
+            return {
+                "java_count": 0,
+                "decrypt_classes": [f"dexdump:{small_dex[0].filename}"],
+                "techniques": ["dexdump fallback (anti-jadx bypass)"],
+                "best_file": small_dex[0].filename,
+                "excerpt": (
+                    "Key strings:\n" + "\n".join(f"  {s}" for s in short_strings[:16])
+                    + "\n\nDecrypt/loader bytecode ops:\n" + "\n".join(f"  {o}" for o in ops[:20])
+                )[:1600],
+                "hex_decoded": [],
+                "stringfog": {"matched_calls": 0, "unique_strings": 0, "urls": [], "ips": [], "high_value": []},
+            }
+    except Exception:
+        return None
+
+
 def _extract_jadx_stub_intel(zf: zipfile.ZipFile, dex_entries: List[zipfile.ZipInfo]) -> Optional[Dict[str, Any]]:
     """Run read-only jadx --no-res on small stub DEX files (<=2 MB) to uncover custom decryptors generically.
 
@@ -351,7 +422,7 @@ def _extract_jadx_stub_intel(zf: zipfile.ZipFile, dex_entries: List[zipfile.ZipI
 
             sf_res = decode_stringfog_calls(src_dir / "sources")
             if not techniques and not decrypt_classes and sf_res["matched_calls"] == 0 and not hex_decoded:
-                return None
+                return _extract_dexdump_fallback_intel(zf, dex_entries)
             return {
                 "java_count": len(java_files),
                 "decrypt_classes": decrypt_classes[:10],
@@ -362,7 +433,7 @@ def _extract_jadx_stub_intel(zf: zipfile.ZipFile, dex_entries: List[zipfile.ZipI
                 "stringfog": sf_res,
             }
     except Exception:
-        return None
+        return _extract_dexdump_fallback_intel(zf, dex_entries)
 
 
 def _summarize_decrypted_stage2(stage2_raw: bytes, method_desc: str, source_entry: str) -> Dict[str, Any]:
