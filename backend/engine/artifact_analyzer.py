@@ -78,7 +78,7 @@ MAX_ARTIFACT_BYTES = int(os.getenv("WITCHER_MAX_ARTIFACT_BYTES", str(15 * 1024 *
 
 _ASCII_STR_RE = re.compile(rb"[\x20-\x7e]{6,180}")
 _UTF16_STR_RE = re.compile(rb"(?:[\x20-\x7e]\x00){6,120}")
-_URL_RE = re.compile(r"https?://[^\s'\"<>\\)]{4,140}", re.IGNORECASE)
+_URL_RE = re.compile(r"(?:https?|wss?)://[^\s'\"<>\\)]{4,140}", re.IGNORECASE)
 _IP_PORT_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?\b")
 _DOMAIN_RE = re.compile(
     r"\b((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:com|net|org|io|top|xyz|tk|ru|cn|pw|cc|dev|app|ai|id|info|biz|me|co|click|buzz|test))\b",
@@ -789,6 +789,20 @@ async def analyze_artifact_flow(
         obf_string_report,
         packer_report=packer_report,
     )
+    if apk_meta and not embedded_urls and not embedded_ips:
+        locked_bs = [bs for bs in (apk_meta.get("blind_spots") or []) if not bs.get("decrypted")]
+        if locked_bs:
+            bs0 = locked_bs[0]
+            network_blind_spot = {
+                "active": True,
+                "blind_spot_type": "encrypted_apk_asset",
+                "protector": f"Encrypted APK asset ({bs0['entry']}, {bs0['pct_of_apk']}%)",
+                "network_api_count": sum(1 for c in capabilities if c.category == "network"),
+                "reason": (
+                    f"Stage-2 payload inside {bs0['entry']} (entropy {bs0['entropy']}) is encrypted statically. "
+                    "Inspect 'JADX Stub Decryptor Analysis' in Decoded Layers or capture plaintext in isolated Android sandbox."
+                ),
+            }
 
     known_good_lib = match_known_good_library(
         filename=filename,

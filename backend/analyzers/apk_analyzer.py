@@ -15,6 +15,11 @@ import subprocess
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
+from backend.analyzers.apk_deobf import (
+    carve_png_trailers,
+    decode_hex_xor_constants,
+    decode_stringfog_calls,
+)
 from backend.engine.artifact_models import (
     ArtifactCapability,
     ArtifactDecodedLayer,
@@ -319,11 +324,15 @@ def _extract_jadx_stub_intel(zf: zipfile.ZipFile, dex_entries: List[zipfile.ZipI
             best_excerpt = ""
             techniques: List[str] = []
             decrypt_classes: List[str] = []
+            hex_decoded: List[Tuple[str, str]] = []
             for jf in java_files[:80]:
                 try:
                     txt = jf.read_text(encoding="utf-8", errors="ignore")
                 except Exception:
                     continue
+                for hx_pair in decode_hex_xor_constants(txt):
+                    if hx_pair not in hex_decoded and len(hex_decoded) < 20:
+                        hex_decoded.append(hx_pair)
                 score = 0
                 for pat, label in sig_patterns:
                     if re.search(pat, txt):
@@ -340,7 +349,8 @@ def _extract_jadx_stub_intel(zf: zipfile.ZipFile, dex_entries: List[zipfile.ZipI
                         lines = [ln for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith(("import ", "/*"))][:32]
                         best_excerpt = "\n".join(lines)[:1400]
 
-            if not techniques and not decrypt_classes:
+            sf_res = decode_stringfog_calls(src_dir / "sources")
+            if not techniques and not decrypt_classes and sf_res["matched_calls"] == 0 and not hex_decoded:
                 return None
             return {
                 "java_count": len(java_files),
@@ -348,6 +358,8 @@ def _extract_jadx_stub_intel(zf: zipfile.ZipFile, dex_entries: List[zipfile.ZipI
                 "techniques": techniques,
                 "best_file": best_file,
                 "excerpt": best_excerpt,
+                "hex_decoded": hex_decoded,
+                "stringfog": sf_res,
             }
     except Exception:
         return None
@@ -919,7 +931,44 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
                     )
                 )
 
-    # 5. Anti-unzip fake encryption / decoy entry detection
+        # 4b. PNG-after-IEND steganography trailer scan (catches hidden Stage-3/4 payloads inside res/drawable/*.png)
+        png_trailers = carve_png_trailers(zf)
+        for pt in png_trailers:
+            sections.append(
+                ArtifactSectionInfo(
+                    name=pt["entry"][:24],
+                    offset=pt["trailer_offset"],
+                    size=pt["trailer_size"],
+                    entropy=7.95,
+                    flags=["PNG_TRAIL", "ENC"],
+                    suspicious=True,
+                    note=f"Hidden payload after PNG IEND ({pt['trailer_size']:,} B, magic={pt['trailer_magic'][:16]})",
+                )
+            )
+            capabilities.append(
+                ArtifactCapability(
+                    indicator=pt["entry"],
+                    capability=f"PNG steganography trailer after IEND ({pt['trailer_size']:,} B hidden payload)",
+                    category="evasion",
+                    mitre="T1406",
+                )
+            )
+            decoded_layers.append(
+                ArtifactDecodedLayer(
+                    layer="PNG Steganography Trailer (After IEND)",
+                    encoding="PNG IEND + Trailing Blob",
+                    source_ref=pt["entry"],
+                    output=(
+                        f"Entry: {pt['entry']}\n"
+                        f"Total PNG Size: {pt['png_size']:,} B\n"
+                        f"IEND Offset: {pt['iend_offset']} | Trailer Offset: {pt['trailer_offset']}\n"
+                        f"Hidden Trailer Size: {pt['trailer_size']:,} B\n"
+                        f"Trailer Magic: {pt['trailer_magic']}"
+                    ),
+                )
+            )
+
+        # 5. Anti-unzip fake encryption / decoy entry detection
     if enc_flag_entries or spoofed_path_entries:
         capabilities.append(
             ArtifactCapability(
@@ -1058,6 +1107,24 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
         ]
         if jadx_intel["decrypt_classes"]:
             j_lines.append("Candidate stub classes: " + ", ".join(jadx_intel["decrypt_classes"]))
+        if jadx_intel.get("hex_decoded"):
+            j_lines.append("Decoded hex-XOR constants:\n  - " + "\n  - ".join(f"{h} -> {v}" for h, v in jadx_intel["hex_decoded"][:12]))
+        sf_info = jadx_intel.get("stringfog") or {}
+        if sf_info.get("matched_calls"):
+            j_lines.append(f"StringFog XOR calls decoded: {sf_info['matched_calls']} ({sf_info.get('unique_strings', 0)} unique)")
+            for u in sf_info.get("urls") or []:
+                if u not in urls_found:
+                    urls_found.append(u)
+                    dex_strings.append(u)
+            for ip in sf_info.get("ips") or []:
+                if ip not in dex_strings:
+                    dex_strings.append(ip)
+            if sf_info.get("urls"):
+                j_lines.append("StringFog URLs/WS:\n  - " + "\n  - ".join(sf_info["urls"][:12]))
+            if sf_info.get("ips"):
+                j_lines.append("StringFog IPs:\n  - " + "\n  - ".join(sf_info["ips"][:12]))
+            if sf_info.get("high_value"):
+                j_lines.append("StringFog High-Value Strings:\n  - " + "\n  - ".join(sf_info["high_value"][:12]))
         if jadx_intel["best_file"] and jadx_intel["excerpt"]:
             j_lines.append(f"\nExcerpt ({jadx_intel['best_file']}):\n{jadx_intel['excerpt']}")
         decoded_layers.append(
