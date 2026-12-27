@@ -743,8 +743,8 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
         </div>
       )}
 
-      <div className="grid md:grid-cols-2 gap-4">
-        <section className="bg-[#0E131D] border border-white/[0.06] rounded-lg p-4 space-y-2">
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        <section className="min-w-0 bg-[#0E131D] border border-white/[0.06] rounded-lg p-4 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
               <Globe weight="duotone" className="w-4 h-4 text-sky-400" />
@@ -796,7 +796,7 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
           )}
         </section>
 
-        <section className="bg-[#0E131D] border border-white/[0.06] rounded-lg p-4 space-y-2">
+        <section className="min-w-0 bg-[#0E131D] border border-white/[0.06] rounded-lg p-4 space-y-2">
           <div className="text-xs font-semibold text-slate-200 flex items-center gap-2">
             <ShieldCheck weight="duotone" className="w-4 h-4 text-sky-400" />
             <span>Capabilities &amp; MITRE ({record.capabilities.length})</span>
@@ -806,10 +806,10 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
           ) : (
             <div className="space-y-1.5 max-h-72 overflow-y-auto">
               {record.capabilities.map((c, i) => (
-                <div key={i} className="px-2.5 py-2 rounded bg-[#131823] border border-white/[0.05] text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono-tech text-slate-100 text-[11px]">{c.indicator}</span>
-                    <div className="flex items-center gap-1.5">
+                <div key={i} className="px-2.5 py-2 rounded bg-[#131823] border border-white/[0.05] text-xs break-words [overflow-wrap:anywhere]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono-tech text-slate-100 text-[11px] break-all">{c.indicator}</span>
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <span className="px-1.5 py-0.5 rounded bg-white/[0.05] font-mono-tech text-[9px] text-slate-400 uppercase">
                         {c.category}
                       </span>

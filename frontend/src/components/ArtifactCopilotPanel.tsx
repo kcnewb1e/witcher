@@ -150,7 +150,7 @@ export function ArtifactCopilotPanel({ caseId, onClose }: Props) {
                 : "bg-[#131823] border border-white/[0.07] text-slate-200 mr-2"
             }`}
           >
-            <div>{m.text}</div>
+            <div className="break-words [overflow-wrap:anywhere]">{m.text}</div>
             {m.isError && m.retryQuestion && (
               <button
                 onClick={() => ask(m.retryQuestion!)}
