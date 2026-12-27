@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Copy, Check, Globe, ShieldCheck, FileCode, DownloadSimple, Eye, EyeSlash, UploadSimple, CircleNotch, Cpu } from "@phosphor-icons/react";
 import { ArtifactFlowRecord } from "../types";
 import { apiFetch } from "../utils/api";
@@ -40,6 +40,27 @@ function defangLocal(val: string): string {
   return val.replace(/\./g, "[.]");
 }
 
+const ROLE_BADGE: Record<string, string> = {
+  primary_c2: "bg-red-950/70 border-red-700/70 text-red-200",
+  stage2_payload: "bg-red-950/60 border-red-700/60 text-red-200",
+  telegram_bot_c2: "bg-red-950/60 border-red-700/60 text-red-200",
+  dead_drop_resolver: "bg-amber-950/70 border-amber-700/60 text-amber-200",
+  compromised_bucket: "bg-amber-950/70 border-amber-700/60 text-amber-200",
+  cloud_storage_abuse: "bg-amber-950/60 border-amber-700/60 text-amber-200",
+  beacon_endpoint: "bg-amber-950/60 border-amber-700/60 text-amber-200",
+  suspicious_tld: "bg-amber-950/50 border-amber-800/60 text-amber-200",
+  benign_oss: "bg-emerald-950/50 border-emerald-800/60 text-emerald-200",
+  legit_platform_api: "bg-slate-800/70 border-slate-600/70 text-slate-200",
+  author_social: "bg-slate-800/60 border-slate-700/60 text-slate-300",
+  unknown: "bg-slate-900/80 border-slate-700/60 text-slate-300",
+};
+
+function defangProseLocal(val: string): string {
+  return val
+    .replace(/\b(https?|wss?):\/\/[^\s<>'")]+/gi, (m) => defangLocal(m))
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, (m) => m.replace(/\./g, "[.]"));
+}
+
 export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
   const [copiedYara, setCopiedYara] = useState(false);
   const [copiedIocs, setCopiedIocs] = useState(false);
@@ -51,7 +72,74 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
   const [vmpErr, setVmpErr] = useState("");
   const [dnsBusy, setDnsBusy] = useState(false);
   const [dnsErr, setDnsErr] = useState("");
+  const [rolesBusy, setRolesBusy] = useState(false);
+  const [rolesErr, setRolesErr] = useState("");
+  const [huntErr, setHuntErr] = useState("");
   const [correlations, setCorrelations] = useState<Array<{ case_id: string; filename: string; risk_score: number; reasons: string[] }>>([]);
+  const rolesAbortRef = useRef<AbortController | null>(null);
+  const caseIdRef = useRef(record.case_id);
+  caseIdRef.current = record.case_id;
+
+  useEffect(() => {
+    return () => {
+      rolesAbortRef.current?.abort();
+    };
+  }, []);
+
+  async function downloadHunting(fmt: "kql" | "spl" | "eql") {
+    setHuntErr("");
+    try {
+      const res = await apiFetch(`/api/artifacts/${encodeURIComponent(record.case_id)}/hunting?fmt=${fmt}`);
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+        setHuntErr(typeof d.detail === "string" ? d.detail : `${fmt.toUpperCase()} export failed (${res.status})`);
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const safeId = record.case_id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || "case";
+      a.href = url;
+      a.download = `${safeId}_hunt.${fmt}`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setHuntErr(err instanceof Error ? err.message : `${fmt.toUpperCase()} export failed`);
+    }
+  }
+
+  async function classifyUrlRoles() {
+    rolesAbortRef.current?.abort();
+    const controller = new AbortController();
+    rolesAbortRef.current = controller;
+    const reqCaseId = record.case_id;
+    setRolesBusy(true);
+    setRolesErr("");
+    try {
+      const res = await apiFetch(`/api/artifacts/${encodeURIComponent(reqCaseId)}/enrich/roles`, {
+        method: "POST",
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+        setRolesErr(typeof d.detail === "string" ? d.detail : `URL classification failed (${res.status})`);
+        return;
+      }
+      const updated: ArtifactFlowRecord = await res.json();
+      if (!controller.signal.aborted && updated.case_id === caseIdRef.current) {
+        onRecordUpdated?.(updated);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setRolesErr(err instanceof Error ? err.message : "URL classification failed");
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setRolesBusy(false);
+      }
+    }
+  }
 
   async function resolvePassiveDns() {
     setDnsBusy(true);
@@ -240,6 +328,7 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
               {fmt}
             </button>
           ))}
+          <span className="h-4 w-px bg-white/[0.1] mx-0.5" />
           {(["suricata", "sigma", "stix"] as const).map((fmt) => (
             <button
               key={fmt}
@@ -251,23 +340,83 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
               {fmt}
             </button>
           ))}
-          {record.embedded_urls.length > 0 && (
+          <span className="h-4 w-px bg-white/[0.1] mx-0.5" />
+          {(["kql", "spl", "eql"] as const).map((fmt) => (
             <button
-              onClick={resolvePassiveDns}
-              disabled={dnsBusy}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-sky-950/50 border border-sky-700/60 hover:border-sky-400 text-sky-200 disabled:opacity-50"
-              title="Opt-in passive DNS lookup (A/AAAA/CNAME/NS via Cloudflare DoH). Never contacts target HTTP hosts."
+              key={fmt}
+              onClick={() => downloadHunting(fmt)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-violet-950/40 border border-violet-800/50 hover:border-violet-400 text-violet-200 uppercase"
+              title={`Download ${fmt.toUpperCase()} hunting query`}
             >
-              {dnsBusy ? <CircleNotch className="w-3 h-3 animate-spin" /> : <Globe className="w-3 h-3" />}
-              <span>{dnsBusy ? "Resolving..." : "Resolve DNS"}</span>
+              <DownloadSimple className="w-3 h-3" />
+              {fmt}
             </button>
+          ))}
+          {record.embedded_urls.length > 0 && (
+            <>
+              <button
+                onClick={classifyUrlRoles}
+                disabled={rolesBusy}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-950/50 border border-amber-700/60 hover:border-amber-400 text-amber-200 disabled:opacity-50"
+                title="Classify extracted URL roles (C2 vs Dead-Drop vs Stage-2 vs Benign OSS)"
+              >
+                {rolesBusy ? <CircleNotch className="w-3 h-3 animate-spin" /> : <ShieldCheck className="w-3 h-3" />}
+                <span>{rolesBusy ? "Classifying..." : "Classify URLs"}</span>
+              </button>
+              <button
+                onClick={resolvePassiveDns}
+                disabled={dnsBusy}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-sky-950/50 border border-sky-700/60 hover:border-sky-400 text-sky-200 disabled:opacity-50"
+                title="Opt-in passive DNS lookup (A/AAAA/CNAME/NS via Cloudflare DoH). Never contacts target HTTP hosts."
+              >
+                {dnsBusy ? <CircleNotch className="w-3 h-3 animate-spin" /> : <Globe className="w-3 h-3" />}
+                <span>{dnsBusy ? "Resolving..." : "Resolve DNS"}</span>
+              </button>
+            </>
           )}
         </div>
       </div>
 
-      {dnsErr && (
+      {/* Semantic URL Role Classification */}
+      {(() => {
+        const hm = record.header_meta as Record<string, unknown> | undefined;
+        const roles = hm?.url_roles as
+          | Array<{ url: string; host: string; role: string; reason: string; confidence?: number; source?: string }>
+          | undefined;
+        const engine = typeof hm?.url_roles_engine === "string" ? hm.url_roles_engine : "";
+        const note = typeof hm?.url_roles_note === "string" ? hm.url_roles_note : "";
+        if (!roles || roles.length === 0) return null;
+        return (
+          <section className="bg-[#0F131C] border border-amber-800/50 rounded-lg p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-tech uppercase text-amber-300">
+              <span>URL Role Classification ({roles.length})</span>
+              <span className="text-[10px] normal-case text-slate-400">
+                {engine ? `engine: ${engine}` : ""}
+                {note ? ` (${note})` : ""}
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {roles.map((r, i) => (
+                <div key={`${r.url}-${i}`} className="px-3 py-1.5 rounded bg-[#090C11] border border-white/[0.06] text-[11px] flex flex-wrap items-center gap-2">
+                  <span className={`px-1.5 py-0.5 rounded border font-mono-tech text-[9.5px] uppercase ${ROLE_BADGE[r.role] || ROLE_BADGE.unknown}`}>
+                    {r.role.replace(/_/g, " ")}
+                  </span>
+                  <span className="font-mono-tech text-slate-100 break-all">{defanged ? defangLocal(r.url) : r.url}</span>
+                  <span className="text-[10px] text-slate-400">{defanged ? defangProseLocal(r.reason) : r.reason}</span>
+                  <span className="ml-auto flex items-center gap-1.5 text-[9.5px] font-mono-tech text-slate-500">
+                    {typeof r.confidence === "number" && <span>{Math.round(r.confidence * 100)}%</span>}
+                    {r.source && <span>{r.source}</span>}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+        );
+      })()}
+
+      {(dnsErr || rolesErr || huntErr) && (
         <div className="px-3 py-2 rounded bg-red-950/40 border border-red-800/60 text-[11px] font-mono-tech text-red-200">
-          {dnsErr}
+          {[dnsErr, rolesErr, huntErr].filter(Boolean).join(" | ")}
         </div>
       )}
 

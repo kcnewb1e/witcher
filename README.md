@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Python-3.11-38bdf8?style=for-the-badge&logo=python&logoColor=white&labelColor=0b0f17" alt="Python 3.11" />
   <img src="https://img.shields.io/badge/React-18-38bdf8?style=for-the-badge&logo=react&logoColor=white&labelColor=0b0f17" alt="React 18" />
   <img src="https://img.shields.io/badge/Docker-Ready-10b981?style=for-the-badge&logo=docker&logoColor=white&labelColor=0b0f17" alt="Docker Ready" />
-  <img src="https://img.shields.io/badge/Tests-134_Passed-10b981?style=for-the-badge&labelColor=0b0f17" alt="Tests 134 Passed" />
+  <img src="https://img.shields.io/badge/Tests-140_Passed-10b981?style=for-the-badge&labelColor=0b0f17" alt="Tests 140 Passed" />
   <img src="https://img.shields.io/badge/Exports-YARA_|_Sigma_|_Suricata_|_STIX-f59e0b?style=for-the-badge&labelColor=0b0f17" alt="Exports YARA Sigma Suricata STIX" />
   <img src="https://img.shields.io/badge/Execution-Zero_Run-ef4444?style=for-the-badge&labelColor=0b0f17" alt="Zero Execution" />
 </p>
@@ -33,7 +33,8 @@ Witcher analyzes untrusted files in an autonomous static pipeline and turns them
 - Android APK and JVM bytecode analysis: AES/CRLX/SVLT asset decryption, PNG trailer carving, StringFog decoding, optional `jadx`/`dexdump` fallback, and pure-Python JVM constant-pool extraction (zero `javap` required).
 - Packer, virtualizer, and template detection: VMProtect, Themida, Enigma, UPX, ConfuserEx, PyInstaller, Go `garble`, XMRig configs, ClickFix lures, TeamCity XStream RCE (`CVE-2026-63077`), and AWS EC2 recon.
 - VMProtect lab: optional air-gapped Wine amd64 and Unicorn sidecars (`--network none`) for VM entry triage and memory polling.
-- SOC detection exports: validated **YARA** drafts, **Suricata 6/7** rules, **Sigma 2.x** multi-document YAML (verified with `pySigma`), and **STIX 2.1** JSON bundles (verified with OASIS `stix2-validator`).
+- SOC detection and hunting exports: validated **YARA** drafts, **Suricata 6/7** rules, **Sigma 2.x** multi-document YAML (verified with `pySigma`), **STIX 2.1** JSON bundles (verified with OASIS `stix2-validator`), and deterministic **KQL / SPL / EQL** threat hunting queries.
+- Grounded AI Copilot and URL role classification: evidence-grounded Artifact AI Copilot with verified citations, IOC hallucination scrubbing, and deterministic-first URL role triage (`primary_c2`, `dead_drop_resolver`, `stage2_payload`, `cloud_storage_abuse`, `benign_oss`).
 - Campaign correlation and runtime trace compare: cross-case clustering by SHA-256, imphash, domain, IP, and capability; two-artifact diff API; Zeek TSV/JSONL, HAR, and Sysmon trace comparison.
 - Grounded AI and reporting: optional cloud or local AI with PII redaction, anti-hallucination guardrails, DFIR next-step suggestions, WeasyPrint A4 PDF/HTML/Markdown reports, and defanged indicators (`hxxps://`, `wxxss://`).
 - Storage and audit safety: SHA-256 content-addressed blob deduplication, hash-chained SQLite audit log, and fail-closed Bearer token auth on non-loopback binds.

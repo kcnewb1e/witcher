@@ -9,6 +9,7 @@ import {
   Key,
   Lightning,
   MagicWand,
+  Sparkle,
   Stack,
 } from "@phosphor-icons/react";
 import { animate } from "animejs";
@@ -22,6 +23,7 @@ import { ArtifactDecodeView } from "./components/ArtifactDecodeView";
 import { ArtifactStructureView } from "./components/ArtifactStructureView";
 import { ArtifactIOCView } from "./components/ArtifactIOCView";
 import { ArtifactNodePanel } from "./components/ArtifactNodePanel";
+import { ArtifactCopilotPanel } from "./components/ArtifactCopilotPanel";
 import {
   AIConfigPublic,
   ArtifactFlowRecord,
@@ -69,6 +71,7 @@ class DrawerErrorBoundary extends React.Component<
 
 export function App() {
   const [artifactTab, setArtifactTab] = useState<ArtifactTab>("flow");
+  const [copilotOpen, setCopilotOpen] = useState(false);
   const [artifacts, setArtifacts] = useState<ArtifactSummary[]>([]);
   const [activeArtifact, setActiveArtifact] = useState<ArtifactFlowRecord | null>(null);
   const [showDropModal, setShowDropModal] = useState(false);
@@ -147,6 +150,7 @@ export function App() {
       await loadArtifact(remaining[0].case_id);
     } else {
       setActiveArtifact(null);
+      setCopilotOpen(false);
       setSelectedArtifactNode(null);
     }
   }
@@ -261,6 +265,18 @@ export function App() {
           </button>
 
           <button
+            onClick={() => setCopilotOpen((v) => !v)}
+            disabled={!activeArtifact}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm border disabled:opacity-40 ${
+              copilotOpen
+                ? "bg-violet-950/70 border-violet-500 text-violet-100"
+                : "bg-[#131823] border-[#242D40] text-violet-300 hover:border-violet-500/70"
+            }`}
+          >
+            <Sparkle weight="duotone" className="w-3.5 h-3.5" />
+            <span>Copilot</span>
+          </button>
+          <button
             onClick={() => handleExportArtifactReport("pdf")}
             disabled={!activeArtifact}
             className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm bg-[#131823] border border-[#242D40] hover:border-red-500/70 text-slate-200 disabled:opacity-40"
@@ -347,6 +363,8 @@ export function App() {
             ) : (
               <>
                 <ArtifactVerdictStrip record={activeArtifact} onRecordUpdated={(u) => setActiveArtifact(u)} />
+                <div className="flex-1 flex overflow-hidden">
+                <div className="flex-1 flex flex-col overflow-hidden min-w-0">
                 {artifactTab === "flow" ? (
                   <div className="flex-1 flex overflow-hidden">
                     <AttackGraphCanvas
@@ -377,8 +395,17 @@ export function App() {
                 ) : artifactTab === "structure" ? (
                   <ArtifactStructureView record={activeArtifact} />
                 ) : (
-                  <ArtifactIOCView record={activeArtifact} onRecordUpdated={(u) => setActiveArtifact(u)} />
+                  <ArtifactIOCView key={activeArtifact.case_id} record={activeArtifact} onRecordUpdated={(u) => setActiveArtifact(u)} />
                 )}
+                </div>
+                {copilotOpen && (
+                  <ArtifactCopilotPanel
+                    key={activeArtifact.case_id}
+                    caseId={activeArtifact.case_id}
+                    onClose={() => setCopilotOpen(false)}
+                  />
+                )}
+                </div>
               </>
             )
           )}

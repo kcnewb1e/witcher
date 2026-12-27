@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from collector.witcher_collect import (
     DockerInspector,
@@ -1305,6 +1305,72 @@ def compare_artifacts_endpoint(req: Dict[str, Any]) -> Dict[str, Any]:
     if data_a is None or data_b is None:
         raise HTTPException(status_code=404, detail="One or both artifact cases not found")
     return compare_two_artifacts(ArtifactFlowRecord(**data_a), ArtifactFlowRecord(**data_b))
+
+
+class ArtifactAskRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=600)
+
+
+@app.get("/api/artifacts/{case_id}/hunting", dependencies=[Depends(require_api_token)])
+def export_artifact_hunting_endpoint(
+    case_id: str,
+    fmt: str = Query("kql", pattern="^(kql|spl|eql)$"),
+) -> Response:
+    """Export deterministic KQL (Defender), SPL (Splunk), or EQL (Elastic) hunting queries."""
+    from backend.analyzers.artifact_copilot import build_hunting_query
+
+    data = get_store().get_artifact_case(case_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Artifact case not found")
+    safe_case = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in case_id)[:32] or "case"
+    content, media_type, ext = build_hunting_query(ArtifactFlowRecord(**data), fmt=fmt)
+    return Response(
+        content=content.encode("utf-8"),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_case}_hunt.{ext}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/api/artifacts/{case_id}/enrich/roles", response_model=ArtifactFlowRecord, dependencies=[Depends(require_api_token), Depends(rate_limit_heavy)])
+async def enrich_artifact_url_roles_endpoint(case_id: str) -> ArtifactFlowRecord:
+    """Classify extracted URLs into DFIR roles (primary_c2, dead_drop_resolver, stage2_payload, benign_oss, etc.)."""
+    from backend.analyzers.artifact_copilot import enrich_url_roles_with_ai
+
+    store = get_store()
+    data = store.get_artifact_case(case_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Artifact case not found")
+    rec = ArtifactFlowRecord(**data)
+    prev_roles = (rec.header_meta or {}).get("url_roles")
+    roles, engine, note = await enrich_url_roles_with_ai(rec, previous_roles=prev_roles if isinstance(prev_roles, list) else None)
+    hm = dict(rec.header_meta or {})
+    hm["url_roles"] = roles
+    hm["url_roles_engine"] = engine
+    if note:
+        hm["url_roles_note"] = note
+    else:
+        hm.pop("url_roles_note", None)
+    rec.header_meta = hm
+    store.save_artifact_case(rec)
+    return rec
+
+
+@app.post("/api/artifacts/{case_id}/ask", dependencies=[Depends(require_api_token), Depends(rate_limit_heavy)])
+async def ask_artifact_copilot_endpoint(case_id: str, req: ArtifactAskRequest) -> Dict[str, Any]:
+    """Evidence-grounded Artifact AI Copilot with verified citations and deterministic fallback."""
+    from backend.analyzers.artifact_copilot import ask_artifact_copilot
+
+    data = get_store().get_artifact_case(case_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Artifact case not found")
+    question = req.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Provide a non-empty question")
+    return await ask_artifact_copilot(ArtifactFlowRecord(**data), question)
 
 
 @app.post("/api/artifacts/{case_id}/dynamic-trace", response_model=ArtifactFlowRecord, dependencies=[Depends(require_api_token), Depends(rate_limit_heavy)])
