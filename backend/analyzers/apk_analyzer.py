@@ -267,6 +267,92 @@ def _try_decrypt_crlx_svlt(enc: bytes, zf: zipfile.ZipFile) -> Optional[Tuple[by
     return None
 
 
+def _extract_jadx_stub_intel(zf: zipfile.ZipFile, dex_entries: List[zipfile.ZipInfo]) -> Optional[Dict[str, Any]]:
+    """Run read-only jadx --no-res on small stub DEX files (<=2 MB) to uncover custom decryptors generically.
+
+    Works on ANY unknown Android dropper regardless of cipher/wrapper format.
+    """
+    import shutil
+    import tempfile
+
+    if not shutil.which("jadx"):
+        return None
+    small_dex = [d for d in sorted(dex_entries, key=lambda x: x.file_size) if 0 < d.file_size <= 2 * 1024 * 1024][:2]
+    if not small_dex:
+        return None
+
+    sig_patterns: Tuple[Tuple[str, str], ...] = (
+        (r"getAssets\(\)\.open|assetManagerOpen", "Asset stream reader"),
+        (r"AES/GCM|GCMParameterSpec|modes\.GCM", "AES-GCM"),
+        (r"AES/CTR|IvParameterSpec", "AES-CTR/CBC"),
+        (r"HmacSHA|hmac\(|hkdf\(", "HKDF / HMAC-SHA256"),
+        (r"MessageDigest\.getInstance\(\"SHA-256\"", "SHA-256 KDF"),
+        (r"lcgUnpermute|1103515245", "LCG permutation"),
+        (r"nibbleSwap|\>\>\s*4\)\s*\|\s*\(.*\<\<\s*4", "Nibble swap"),
+        (r"Inflater|ZipInputStream|GZIPInputStream", "zlib / ZIP inflate"),
+        (r"InMemoryDexClassLoader|DexClassLoader|T_IM|T_DC", "Dynamic DEX loader"),
+        (r"cipherInit|getDecryptionCipher|javaDecrypt|pullKind|uncloak|unshell", "Custom decryptor routine"),
+        (r"CRLX|SVLT", "CRLX/SVLT vault container"),
+        (r"\^", "XOR transform"),
+    )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="witcher_jadx_") as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            dex_paths: List[str] = []
+            for d in small_dex:
+                out_p = tmp_path / pathlib.PurePosixPath(d.filename).name
+                out_p.write_bytes(zf.read(d.filename))
+                dex_paths.append(str(out_p))
+            src_dir = tmp_path / "src"
+            subprocess.run(
+                ["jadx", "--no-res", "-d", str(src_dir), *dex_paths],
+                capture_output=True,
+                timeout=20,
+            )
+            java_files = sorted((src_dir / "sources").rglob("*.java")) if (src_dir / "sources").exists() else []
+            if not java_files:
+                return None
+
+            best_score = -1
+            best_file = ""
+            best_excerpt = ""
+            techniques: List[str] = []
+            decrypt_classes: List[str] = []
+            for jf in java_files[:80]:
+                try:
+                    txt = jf.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    continue
+                score = 0
+                for pat, label in sig_patterns:
+                    if re.search(pat, txt):
+                        score += 1
+                        if label not in techniques:
+                            techniques.append(label)
+                if score >= 3:
+                    rel = str(jf.relative_to(src_dir / "sources"))
+                    decrypt_classes.append(rel)
+                    if score > best_score:
+                        best_score = score
+                        best_file = rel
+                        # Keep compact excerpt of key lines (no huge dump)
+                        lines = [ln for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith(("import ", "/*"))][:32]
+                        best_excerpt = "\n".join(lines)[:1400]
+
+            if not techniques and not decrypt_classes:
+                return None
+            return {
+                "java_count": len(java_files),
+                "decrypt_classes": decrypt_classes[:10],
+                "techniques": techniques,
+                "best_file": best_file,
+                "excerpt": best_excerpt,
+            }
+    except Exception:
+        return None
+
+
 def _summarize_decrypted_stage2(stage2_raw: bytes, method_desc: str, source_entry: str) -> Dict[str, Any]:
     """Extract high-signal IOCs, config, native libs, and phishing lures from a decrypted stage-2 APK or Vault ZIP."""
     out: Dict[str, Any] = {
@@ -954,6 +1040,40 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
                 encoding="DEX string_ids Table (MUTF-8)",
                 source_ref="classes*.dex",
                 output="\n".join(intel_lines),
+            )
+        )
+
+    # 9. Generic JADX stub decryptor analysis (works on ANY unknown APK format)
+    jadx_intel: Optional[Dict[str, Any]] = None
+    if blind_spots and not any(bs.get("decrypted") for bs in blind_spots):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw), "r") as zf_j:
+                jadx_intel = _extract_jadx_stub_intel(zf_j, dex_entries)
+        except Exception:
+            jadx_intel = None
+    if jadx_intel:
+        j_lines = [
+            f"Decompiled Java classes: {jadx_intel['java_count']}",
+            "Detected crypto/loader chain: " + ", ".join(jadx_intel["techniques"]),
+        ]
+        if jadx_intel["decrypt_classes"]:
+            j_lines.append("Candidate stub classes: " + ", ".join(jadx_intel["decrypt_classes"]))
+        if jadx_intel["best_file"] and jadx_intel["excerpt"]:
+            j_lines.append(f"\nExcerpt ({jadx_intel['best_file']}):\n{jadx_intel['excerpt']}")
+        decoded_layers.append(
+            ArtifactDecodedLayer(
+                layer="JADX Stub Decryptor Analysis (Generic)",
+                encoding="jadx --no-res (read-only)",
+                source_ref=jadx_intel["best_file"] or "classes*.dex",
+                output="\n".join(j_lines),
+            )
+        )
+        capabilities.append(
+            ArtifactCapability(
+                indicator="custom_dex_decryptor_stub",
+                capability=f"Custom multi-layer DEX decryptor stub ({', '.join(jadx_intel['techniques'][:6])})",
+                category="evasion",
+                mitre="T1406",
             )
         )
 
