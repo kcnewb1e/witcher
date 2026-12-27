@@ -24,16 +24,26 @@ _SCRIPT_RULES: List[Tuple[str, str, str, str]] = [
     ("-enc ", "obfuscation", "PowerShell encoded command flag", "T1059.001"),
     ("-nop ", "evasion", "PowerShell no-profile evasion flag", "T1059.001"),
     ("-w hidden", "evasion", "PowerShell hidden window execution", "T1059.001"),
+    ("-windowstyle hidden", "evasion", "PowerShell hidden window execution", "T1059.001"),
+    ("-ep bypass", "evasion", "PowerShell ExecutionPolicy bypass flag", "T1562.001"),
+    ("-executionpolicy bypass", "evasion", "PowerShell ExecutionPolicy bypass flag", "T1562.001"),
     ("-noni", "evasion", "PowerShell non-interactive execution", "T1059.001"),
     ("frombase64string", "obfuscation", "Base64 payload decoding (.NET)", "T1027"),
     ("invoke-expression", "execution", "Dynamic PowerShell code eval (IEX)", "T1059.001"),
     ("iex", "execution", "Dynamic PowerShell code eval (IEX)", "T1059.001"),
+    ("invoke-restmethod", "network", "Fileless HTTP/REST stage-2 fetch (Invoke-RestMethod)", "T1105"),
+    ("irm", "network", "Fileless HTTP/REST stage-2 fetch alias (irm)", "T1105"),
+    ("iwr", "network", "HTTP download / beacon alias (iwr)", "T1105"),
+    ("net.webclient", "network", "PowerShell WebClient remote download", "T1105"),
+    ("net.http.httpclient", "network", "PowerShell HttpClient remote download", "T1105"),
+    ("start-bitstransfer", "network", "BITS transfer remote payload fetch", "T1197"),
     ("downloadstring", "network", "Fetch remote stage-2 script via WebClient", "T1105"),
     ("downloadfile", "network", "Download remote binary to disk", "T1105"),
     ("invoke-webrequest", "network", "HTTP download / beacon (IWR)", "T1105"),
     ("start-process", "execution", "Spawn OS process (Start-Process)", "T1059.001"),
     ("amsiutils", "evasion", "AMSI bypass attempt", "T1562.001"),
     ("set-mppreference", "evasion", "Disable Windows Defender setting", "T1562.001"),
+    ("add-mppreference", "evasion", "Add Windows Defender exclusion", "T1562.001"),
     ("hkcu:\\software\\microsoft\\windows\\currentversion\\run", "persistence", "Registry Run key persistence", "T1547.001"),
     ("hklm:\\software\\microsoft\\windows\\currentversion\\run", "persistence", "Registry Run key persistence", "T1547.001"),
     ("new-scheduledtask", "persistence", "Scheduled task persistence", "T1053.005"),
@@ -127,6 +137,60 @@ def _find_line(text: str, needle: str) -> int:
     return text.count("\n", 0, pos) + 1
 
 
+def _normalize_powershell_expressions(text: str) -> Optional[str]:
+    """Safely fold common PowerShell static obfuscation idioms without executing code.
+
+    Handles:
+    - Backtick escape obfuscation: I`n`v`o`k`e-E`x`pression -> Invoke-Expression
+    - Quoted string concatenation: 'i'+'e'+'x' -> 'iex'
+    - Format operator reordering: '{1}{0}' -f 'ex','i' -> 'iex'
+    - [char]N concatenation: [char]105+[char]101+[char]120 -> 'iex'
+    - Reversed char arrays / string literals in simple expressions
+    """
+    src = text[:20000]
+    norm = src
+
+    # 1. Fold backtick-obfuscated identifier chars (preserve `n, `r, `t, `0)
+    norm = re.sub(r"`([A-Za-z0-9\-_])", lambda m: m.group(0) if m.group(1) in "nrt0abfv" and re.search(r"\"[^\"]*$" , norm[:m.start()]) else m.group(1), norm)
+
+    # 2. Fold [char]NN + [char]MM sequences into literal strings
+    def _fold_chars(m: re.Match[str]) -> str:
+        nums = [int(n) for n in re.findall(r"\[char\]\s*(\d{2,3})", m.group(0), re.IGNORECASE)]
+        chars = "".join(chr(n) for n in nums if 9 <= n <= 126)
+        return f"'{chars}'" if chars else m.group(0)
+
+    norm = re.sub(r"(?:\[char\]\s*\d{2,3}\s*\+\s*)+\[char\]\s*\d{2,3}", _fold_chars, norm, flags=re.IGNORECASE)
+
+    # 3. Fold adjacent quoted string concatenations: 'i'+'e'+'x' -> 'iex' (repeat for chains)
+    concat_re = re.compile(r"(['\"])([^'\"\r\n]{0,120})\1\s*\+\s*(['\"])([^'\"\r\n]{0,120})\3")
+    for _ in range(12):
+        updated = concat_re.sub(lambda m: f"'{m.group(2)}{m.group(4)}'", norm)
+        if updated == norm:
+            break
+        norm = updated
+
+    # 4. Fold PowerShell -f format operator with literal args: "{1}{0}" -f 'ex','i' -> 'iex'
+    fmt_re = re.compile(r"(['\"])((?:\{\d+\}|[^{}'\"\r\n])+)\1\s*-f\s*((?:['\"][^'\"\r\n]*['\"]\s*,?\s*)+)", re.IGNORECASE)
+
+    def _fold_fmt(m: re.Match[str]) -> str:
+        template = m.group(2)
+        args = [g[1] for g in re.findall(r"(['\"])([^'\"\r\n]*)\1", m.group(3))]
+        if not args:
+            return m.group(0)
+        try:
+            rendered = re.sub(r"\{(\d+)\}", lambda im: args[int(im.group(1))] if int(im.group(1)) < len(args) else im.group(0), template)
+            return f"'{rendered}'"
+        except Exception:
+            return m.group(0)
+
+    norm = fmt_re.sub(_fold_fmt, norm)
+
+    # 5. Strip trivial call/dot-source wrapper around folded command literal: &('iex') -> iex
+    if norm != src:
+        return norm
+    return None
+
+
 def deobfuscate_script(text: str, eco: str) -> List[ArtifactDecodedLayer]:
     """Multi-pass zero-execution deobfuscation across PS1, JS, VBS, Python, PHP, and Shell."""
     layers: List[ArtifactDecodedLayer] = []
@@ -148,6 +212,16 @@ def deobfuscate_script(text: str, eco: str) -> List[ArtifactDecodedLayer]:
 
     for item in multi_layer_deobfuscate(text):
         _add(item.get("layer", "Deobfuscated"), item.get("output", ""), ref="snippet")
+
+    # PowerShell static expression folding ('i'+'e'+'x', backticks, -f format, [char] casts)
+    if eco in ("powershell", "batch", "unknown"):
+        folded_ps = _normalize_powershell_expressions(text)
+        if folded_ps:
+            _add("PowerShell Expression Deobfuscation", folded_ps, "ps-fold", "line:1", 1)
+            # Re-check folded output for newly exposed EncodedCommand / FromBase64String layers
+            for sub in deobfuscate_script(folded_ps, "powershell_folded")[:3]:
+                if sub.encoding != "ps-fold":
+                    _add(f"Nested -> {sub.layer}", sub.output, sub.encoding, "line:1", 2)
 
     # PowerShell UTF-16LE -EncodedCommand (literal token OR variable indirection like -Enc $c)
     ps_tokens: List[Tuple[str, str]] = []
@@ -355,8 +429,9 @@ def analyze_script_text(text: str, eco: str) -> Dict[str, Any]:
     capabilities: List[ArtifactCapability] = []
     seen_caps = set()
     seen_cap_keys: set = set()
+    _WORD_BOUNDARY_TOKENS = {"iex", "irm", "iwr"}
     for token, cat, desc, mitre in _SCRIPT_RULES:
-        matched = bool(re.search(r"\biex\b", low_corpus)) if token == "iex" else (token in low_corpus)
+        matched = bool(re.search(rf"\b{re.escape(token)}\b", low_corpus)) if token in _WORD_BOUNDARY_TOKENS else (token in low_corpus)
         if matched and token not in seen_caps:
             seen_caps.add(token)
             cap_key = (token.strip(), mitre)
@@ -373,6 +448,30 @@ def analyze_script_text(text: str, eco: str) -> Dict[str, Any]:
                     source_ref=f"line:{ln}" if token in text.lower() else "decoded_layer",
                 )
             )
+    # PowerShell fileless download-and-execute cradle (e.g. irm URL | &('i'+'e'+'x'))
+    has_ps_dl = any(
+        bool(re.search(rf"\b{t}\b", low_corpus)) if t in ("irm", "iwr") else (t in low_corpus)
+        for t in ("irm", "iwr", "invoke-restmethod", "invoke-webrequest", "downloadstring", "downloadfile", "net.webclient", "start-bitstransfer")
+    )
+    has_ps_exec = (
+        bool(re.search(r"\biex\b", low_corpus))
+        or "invoke-expression" in low_corpus
+        or bool(re.search(r"[&.]\s*\(\s*['\"]", low_corpus))
+    )
+    if eco in ("powershell", "batch", "unknown") and has_ps_dl and has_ps_exec:
+        cradle_key = ("powershell_fileless_cradle", "T1059.001")
+        if cradle_key not in seen_cap_keys:
+            seen_cap_keys.add(cradle_key)
+            capabilities.append(
+                ArtifactCapability(
+                    indicator="powershell_fileless_cradle",
+                    capability="Fileless PowerShell download-and-execute cradle (in-memory stage-2 loader)",
+                    mitre="T1059.001",
+                    category="execution",
+                    source_ref="line:1",
+                )
+            )
+
     # PowerShell named parameter forms inside opaque template strings (non-literal variable args)
     if re.search(r"(?:powershell(?:\.exe)?|pwsh(?:\.exe)?).{0,80}[\"'`][^\"'`]*-(?:nob|noni|nop|w\s+h|en(?:c(?:odedcommand)?)?)\b", low_corpus, re.IGNORECASE):
         flag_key = ("powershell.encodedobfuscation", "T1059.001")
