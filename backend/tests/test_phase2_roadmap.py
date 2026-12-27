@@ -72,14 +72,15 @@ def test_detection_exporter_suricata_sigma_stix() -> None:
         "ART-TEST1",
         "a" * 64,
         ["https://ecosquid-usell-images.s3.us-east-2.amazonaws.com/\x08\x00"],
-        ["195.160.221.203"],
+        ["195.160.221.203:8080"],
         [("teamcity_xstream_rce", "T1190"), ("clickfix_lure", "T1204.004")],
     )
     suri, s_ct, s_ext = export_detections(rec, "suricata")
     assert s_ext == "rules"
     assert "ecosquid-usell-images.s3.us-east-2.amazonaws.com" in suri
     assert "\x08" not in suri
-    assert "195.160.221.203" in suri
+    assert "alert tcp any any -> 195.160.221.203 8080" in suri
+    assert "195.160.221.203:8080 any" not in suri
     assert "CVE-2026-63077" in suri
     assert "/b.gif?e=" in suri
     assert "flow:to_server,established;" in suri
@@ -98,6 +99,7 @@ def test_detection_exporter_suricata_sigma_stix() -> None:
     assert net_doc["logsource"]["category"] == "network_connection"
     assert "DestinationHostname|endswith" in json.dumps(net_doc["detection"])
     assert "DestinationIp" in json.dumps(net_doc["detection"])
+    assert "195.160.221.203:8080" not in json.dumps(net_doc["detection"])
     assert "-" in str(proc_doc["date"])
     assert "attack.t1190" in proc_doc["tags"]
     assert proc_doc["level"] == "critical"
@@ -113,6 +115,8 @@ def test_detection_exporter_suricata_sigma_stix() -> None:
     assert all(r["relationship_type"] == "indicates" for r in rels)
     assert all(r["source_ref"].startswith("indicator--") for r in rels)
     assert all(r["target_ref"].startswith("malware--") for r in rels)
+    ip_inds = [o for o in bundle["objects"] if o["type"] == "indicator" and "ipv4-addr" in o["pattern"]]
+    assert ip_inds[0]["pattern"] == "[ipv4-addr:value = '195.160.221.203' AND network-traffic:dst_port = 8080]"
 
 
 def test_cross_case_correlation_and_compare(tmp_path: Path) -> None:

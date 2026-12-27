@@ -33,8 +33,26 @@ def _extract_hosts(rec: ArtifactFlowRecord) -> List[str]:
     return hosts
 
 
-def _clean_ips(rec: ArtifactFlowRecord) -> List[str]:
-    return [i.strip() for i in (rec.embedded_ips or []) if i and not i.strip().startswith(("127.", "0.", "10.", "192.168."))]
+def _clean_ips(rec: ArtifactFlowRecord) -> List[Tuple[str, str]]:
+    """Return deduplicated (ipv4, port_or_empty) tuples, stripping trailing :port safely."""
+    out: List[Tuple[str, str]] = []
+    seen = set()
+    for raw_ip in rec.embedded_ips or []:
+        s = _CTRL_RE.sub("", (raw_ip or "").strip())
+        if not s:
+            continue
+        port = ""
+        if ":" in s and s.count(":") == 1:
+            host_p, port_p = s.split(":", 1)
+            if port_p.isdigit() and 1 <= int(port_p) <= 65535:
+                s, port = host_p.strip(), port_p
+        if s.startswith(("127.", "0.", "10.", "192.168.")):
+            continue
+        key = (s, port)
+        if s and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
 
 
 def build_suricata_rules(rec: ArtifactFlowRecord) -> str:
@@ -58,10 +76,13 @@ def build_suricata_rules(rec: ArtifactFlowRecord) -> str:
             f'flow:to_server,established; http.host; content:"{host}"; nocase; '
             f'classtype:trojan-activity; sid:{sid_base + idx}; rev:1;)'
         )
-    for ip in _clean_ips(rec)[:15]:
+    for ip, port in _clean_ips(rec)[:15]:
         idx += 1
+        dst_port = port if port else "any"
+        proto = "tcp" if port else "ip"
+        port_lbl = f" port {port}" if port else ""
         lines.append(
-            f'alert ip any any -> {ip} any (msg:"WITCHER {rec.case_id} Outbound IP {ip}"; '
+            f'alert {proto} any any -> {ip} {dst_port} (msg:"WITCHER {rec.case_id} Outbound IP {ip}{port_lbl}"; '
             f'classtype:trojan-activity; sid:{sid_base + idx}; rev:1;)'
         )
     caps = {c.indicator for c in (rec.capabilities or [])}
@@ -170,7 +191,7 @@ def build_sigma_rule(rec: ArtifactFlowRecord) -> str:
         if ips:
             net_lines.append("  selection_ip:")
             net_lines.append("    DestinationIp:")
-            net_lines.extend(f"      - '{ip}'" for ip in ips)
+            net_lines.extend(f"      - '{ip}'" for ip, _ in ips)
             net_cond.append("selection_ip")
         net_lines.extend([
             f"  condition: {' or '.join(net_cond)}",
@@ -247,24 +268,29 @@ def build_stix_bundle(rec: ArtifactFlowRecord) -> str:
             "source_ref": ind_id,
             "target_ref": malware_id,
         })
-    for ip in _clean_ips(rec)[:15]:
-        ind_id = f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:ip:{rec.case_id}:{ip}')}"
+    for ip, port in _clean_ips(rec)[:15]:
+        ind_id = f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:ip:{rec.case_id}:{ip}:{port}')}"
+        pattern = (
+            f"[ipv4-addr:value = '{ip}' AND network-traffic:dst_port = {port}]"
+            if port
+            else f"[ipv4-addr:value = '{ip}']"
+        )
         objects.append({
             "type": "indicator",
             "spec_version": "2.1",
             "id": ind_id,
             "created": now,
             "modified": now,
-            "name": f"IPv4 {ip}",
+            "name": f"IPv4 {ip}" + (f":{port}" if port else ""),
             "indicator_types": ["malicious-activity"],
             "pattern_type": "stix",
-            "pattern": f"[ipv4-addr:value = '{ip}']",
+            "pattern": pattern,
             "valid_from": now,
         })
         objects.append({
             "type": "relationship",
             "spec_version": "2.1",
-            "id": f"relationship--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:rel:ip:{rec.sha256}:{ip}')}",
+            "id": f"relationship--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:rel:ip:{rec.sha256}:{ip}:{port}')}",
             "created": now,
             "modified": now,
             "relationship_type": "indicates",
