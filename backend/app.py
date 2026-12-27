@@ -1270,7 +1270,10 @@ async def upload_dynamic_trace_endpoint(
     else:
         raise HTTPException(status_code=400, detail="Provide a dynamic trace file or trace_text")
     rec = ArtifactFlowRecord(**data)
-    rec.dynamic_comparison = compare_dynamic_trace(rec, txt, tname)
+    from backend.analyzers.zeek_har_parser import normalize_runtime_trace
+
+    normalized_txt = normalize_runtime_trace(txt, tname)
+    rec.dynamic_comparison = compare_dynamic_trace(rec, normalized_txt, tname)
     store.save_artifact_case(rec)
     store.append_audit_log(
         case_id=case_id,

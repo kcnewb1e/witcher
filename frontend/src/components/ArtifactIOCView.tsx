@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Copy, Check, Globe, ShieldCheck, FileCode, DownloadSimple, Eye, EyeSlash, UploadSimple, CircleNotch, Cpu } from "@phosphor-icons/react";
 import { ArtifactFlowRecord } from "../types";
 import { apiFetch } from "../utils/api";
@@ -47,6 +47,23 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
   const [traceText, setTraceText] = useState("");
   const [vmpBusy, setVmpBusy] = useState(false);
   const [vmpErr, setVmpErr] = useState("");
+  const [correlations, setCorrelations] = useState<Array<{ case_id: string; filename: string; risk_score: number; reasons: string[] }>>([]);
+
+  useEffect(() => {
+    let active = true;
+    setCorrelations([]);
+    apiFetch(`/api/artifacts/${encodeURIComponent(record.case_id)}/correlations`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((d) => {
+        if (active && d && Array.isArray(d.related)) {
+          setCorrelations(d.related.slice(0, 6));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [record.case_id]);
 
   async function runVmpEmulation() {
     setVmpBusy(true);
@@ -119,6 +136,18 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
     URL.revokeObjectURL(url);
   }
 
+  async function downloadDetection(fmt: "suricata" | "sigma" | "stix") {
+    const res = await apiFetch(`/api/artifacts/${encodeURIComponent(record.case_id)}/detections?fmt=${fmt}`);
+    if (!res.ok) return;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${record.case_id}.${fmt === "suricata" ? "rules" : fmt === "sigma" ? "yml" : "stix.json"}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   async function uploadDynamicTrace(file?: File) {
     setTraceBusy(true);
     setTraceErr("");
@@ -186,8 +215,40 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
               {fmt}
             </button>
           ))}
+          {(["suricata", "sigma", "stix"] as const).map((fmt) => (
+            <button
+              key={fmt}
+              onClick={() => downloadDetection(fmt)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-red-950/40 border border-red-800/50 hover:border-red-500 text-red-200 uppercase"
+              title={`Download ${fmt.toUpperCase()} detection`}
+            >
+              <DownloadSimple className="w-3 h-3" />
+              {fmt}
+            </button>
+          ))}
         </div>
       </div>
+
+      {/* Cross-Case Campaign Correlation */}
+      {correlations.length > 0 && (
+        <section className="bg-[#0F131C] border border-white/[0.08] rounded-lg p-3.5 space-y-2">
+          <div className="text-[11px] font-mono-tech uppercase text-slate-300">
+            Related Cases / Campaign Correlation ({correlations.length})
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {correlations.map((c) => (
+              <div key={c.case_id} className="px-3 py-2 rounded bg-[#090C11] border border-white/[0.06] text-[11px] flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-mono-tech text-sky-300 truncate">
+                    {c.case_id} <span className="text-slate-500">({c.risk_score}/100)</span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 truncate">{c.reasons.join(" | ")}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Kill-Switch & Execution Guards (HTTP/DNS canary, Mutex, Geo/Locale, Time-bomb, Anti-Analysis) */}
       {record.kill_switch_report?.detected && (record.kill_switch_report.findings?.length || 0) > 0 && (
