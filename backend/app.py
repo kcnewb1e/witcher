@@ -1200,6 +1200,55 @@ def export_artifact_iocs_endpoint(
     )
 
 
+@app.get("/api/artifacts/{case_id}/detections", dependencies=[Depends(require_api_token)])
+def export_artifact_detections_endpoint(
+    case_id: str,
+    fmt: str = Query("suricata", pattern="^(suricata|sigma|stix)$"),
+) -> Response:
+    """Export operational Suricata rules, Sigma YAML, or STIX 2.1 bundle for an artifact case."""
+    from backend.analyzers.detection_exporter import export_detections
+
+    data = get_store().get_artifact_case(case_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Artifact case not found")
+    rec = ArtifactFlowRecord(**data)
+    content, media_type, ext = export_detections(rec, fmt=fmt)
+    return Response(
+        content=content.encode("utf-8"),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{case_id}.{ext}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/api/artifacts/{case_id}/correlations", dependencies=[Depends(require_api_token)])
+def get_artifact_correlations_endpoint(case_id: str) -> Dict[str, Any]:
+    """Find other stored artifact cases sharing SHA-256, imphash, domains, IPs, or capabilities."""
+    from backend.engine.artifact_correlator import correlate_artifact_cases
+
+    store = get_store()
+    if store.get_artifact_case(case_id) is None:
+        raise HTTPException(status_code=404, detail="Artifact case not found")
+    return correlate_artifact_cases(store, case_id)
+
+
+@app.post("/api/artifacts/compare", dependencies=[Depends(require_api_token)])
+def compare_artifacts_endpoint(req: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare two analyzed artifact cases and return structured IOC/capability/risk deltas."""
+    from backend.engine.artifact_correlator import compare_two_artifacts
+
+    case_a = str(req.get("case_a") or "").strip()
+    case_b = str(req.get("case_b") or "").strip()
+    store = get_store()
+    data_a = store.get_artifact_case(case_a)
+    data_b = store.get_artifact_case(case_b)
+    if data_a is None or data_b is None:
+        raise HTTPException(status_code=404, detail="One or both artifact cases not found")
+    return compare_two_artifacts(ArtifactFlowRecord(**data_a), ArtifactFlowRecord(**data_b))
+
+
 @app.post("/api/artifacts/{case_id}/dynamic-trace", response_model=ArtifactFlowRecord, dependencies=[Depends(require_api_token), Depends(rate_limit_heavy)])
 async def upload_dynamic_trace_endpoint(
     case_id: str,

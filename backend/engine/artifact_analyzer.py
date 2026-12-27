@@ -209,7 +209,7 @@ def _scan_embedded_templates_and_obf(
                     indicator=indicator,
                     category=category,
                     severity=severity,
-                    mitre_id=mitre_id,
+                    mitre=mitre_id,
                 )
             )
 
@@ -395,7 +395,13 @@ def _merge_child_flow_into_parent(
 
     # Bubble up only non-noise IOCs & non-lib risks
     if not is_lib:
-        parent.embedded_urls = list(dict.fromkeys(parent.embedded_urls + child.embedded_urls))[:25]
+        parent.embedded_urls = list(
+            dict.fromkeys(
+                re.sub(r"[\x00-\x1f\x7f]+", "", u).strip()
+                for u in (parent.embedded_urls + child.embedded_urls)
+                if re.sub(r"[\x00-\x1f\x7f]+", "", u).strip()
+            )
+        )[:25]
         parent.embedded_ips = list(dict.fromkeys(parent.embedded_ips + child.embedded_ips))[:25]
         parent.suspicious_paths = list(dict.fromkeys(parent.suspicious_paths + child.suspicious_paths))[:20]
         if child.top_strings:
