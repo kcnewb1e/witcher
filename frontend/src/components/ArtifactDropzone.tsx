@@ -64,7 +64,7 @@ export function ArtifactDropzone({ onAnalyzed, compact = false, onCancel }: Prop
       const record: ArtifactFlowRecord = await res.json();
       onAnalyzed(record);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Gagal menganalisis file");
+      setError(err instanceof Error ? err.message : "Failed to analyze file");
     } finally {
       window.clearTimeout(timer);
       setBusy(false);
@@ -155,12 +155,12 @@ export function ArtifactDropzone({ onAnalyzed, compact = false, onCancel }: Prop
               <div className="space-y-1">
                 <CheckCircle weight="duotone" className="w-8 h-8 text-emerald-400 mx-auto" />
                 <div className="text-sm font-mono-tech text-slate-100">{selectedFile.name}</div>
-                <div className="text-[11px] text-slate-400">{(selectedFile.size / 1024).toFixed(1)} KB siap dianalisis</div>
+                <div className="text-[11px] text-slate-400">{(selectedFile.size / 1024).toFixed(1)} KB ready to analyze</div>
               </div>
             ) : (
               <div className="space-y-1.5">
                 <FileArrowUp weight="duotone" className="w-9 h-9 text-sky-400 mx-auto" />
-                <div className="text-sm font-medium text-slate-200">Tarik &amp; lepas 1 file di sini, atau klik untuk memilih</div>
+                <div className="text-sm font-medium text-slate-200">Drag &amp; drop a file here, or click to browse</div>
                 <div className="text-[11px] font-mono-tech text-slate-500">
                   Max 50 MB | Deteksi magic bytes otomatis (tidak bergantung ekstensi)
                 </div>

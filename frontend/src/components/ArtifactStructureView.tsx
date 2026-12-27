@@ -24,7 +24,7 @@ export function ArtifactStructureView({ record }: Props) {
               <Stack weight="duotone" className="w-4 h-4 text-sky-400" />
               Entropy Heatmap ({record.entropy_profile.length} chunks · overall {record.overall_entropy}/8.0)
             </span>
-            <span className="font-mono-tech text-[10px] text-slate-400">Hijau &lt; 6.0 · Kuning 6.0-7.1 · Merah &gt;= 7.1 (packed/encrypted)</span>
+            <span className="font-mono-tech text-[10px] text-slate-400">Green &lt; 6.0 · Amber 6.0-7.1 · Red &gt;= 7.1 (packed/encrypted)</span>
           </div>
           <div className="flex items-end gap-0.5 h-16">
             {record.entropy_profile.map((b, i) => {
@@ -103,7 +103,7 @@ export function ArtifactStructureView({ record }: Props) {
         <section className="bg-[#0E131D] border border-white/[0.06] rounded-lg overflow-hidden">
           <div className="px-4 py-2.5 border-b border-white/[0.06] text-xs font-semibold text-slate-200 flex items-center gap-2">
             <Cpu weight="duotone" className="w-4 h-4 text-emerald-400" />
-            <span>Imports / Modules ({record.imports.length})</span>
+            <span>Imports / Modules ({record.imports.length}{record.imports.length > 120 ? ", showing first 120" : ""})</span>
           </div>
           <div className="overflow-x-auto max-h-80 overflow-y-auto">
             <table className="w-full text-left text-xs">

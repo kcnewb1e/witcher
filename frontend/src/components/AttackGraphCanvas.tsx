@@ -1937,9 +1937,9 @@ export const AttackGraphCanvas: React.FC<Props> = ({
       <div
         data-interactive="true"
         data-hud="true"
-        className="absolute left-3.5 right-52 bottom-[92px] z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none"
+        className="absolute left-3.5 right-52 bottom-[64px] z-20 flex flex-nowrap overflow-x-auto items-center justify-between gap-2 pointer-events-none"
       >
-        <div className="pointer-events-auto inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#0E131D]/92 backdrop-blur-sm border border-white/[0.08] shadow-lg text-[11px] font-mono-tech">
+        <div className="pointer-events-auto inline-flex shrink-0 items-center gap-1 px-2 py-1 rounded-full bg-[#0E131D]/95 backdrop-blur-sm border border-white/[0.08] shadow-lg text-[10.5px] font-mono-tech">
           <span className="text-[9.5px] uppercase tracking-wider text-slate-500 px-1.5">
             {graph.collection_mode === "static-artifact-analysis" ? "Stage" : "Boundary"}
           </span>

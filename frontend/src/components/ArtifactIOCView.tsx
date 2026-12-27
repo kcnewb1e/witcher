@@ -160,7 +160,7 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
       } else if (traceText.trim()) {
         fd.append("trace_text", traceText);
       } else {
-        setTraceErr("Pilih file trace atau tempel ringkasan Sysmon/Procmon/PCAP.");
+        setTraceErr("Select a trace file or paste a Sysmon/Procmon/PCAP/Zeek/HAR summary.");
         return;
       }
       const res = await apiFetch(`/api/artifacts/${encodeURIComponent(record.case_id)}/dynamic-trace`, {
@@ -190,7 +190,7 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
         <div>
           <h2 className="text-sm font-semibold text-slate-100">Categorized IOCs, Runtime Trace Compare &amp; YARA Draft</h2>
           <p className="text-[11px] text-slate-400">
-            Dipisahkan berdasarkan risk tier (C2 vs CDN/Repo vs OSS/Social); default defanged (`hxxps://`) untuk keamanan sharing.
+            Grouped by risk tier (C2 vs CDN/Repo vs OSS/Social); defanged by default (`hxxps://`) for safe sharing.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono-tech">
@@ -530,7 +530,7 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
             )}
           </div>
           {totalNet === 0 ? (
-            <div className="text-xs text-slate-500">Tidak ada URL atau IP routable terdeteksi.</div>
+            <div className="text-xs text-slate-500">No routable URLs or IPs detected.</div>
           ) : (
             <div className="space-y-1.5 font-mono-tech text-[11px] max-h-72 overflow-y-auto">
               {(urlItems.length ? urlItems : record.embedded_urls.map((u) => ({ url: u, defanged: defangLocal(u), category: "external_api", risk_tier: "medium", reason: "" }))).map((u, i) => {
@@ -575,7 +575,7 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
             <span>Capabilities &amp; MITRE ({record.capabilities.length})</span>
           </div>
           {record.capabilities.length === 0 ? (
-            <div className="text-xs text-slate-500">Tidak ada capability indicator berbahaya terdeteksi.</div>
+            <div className="text-xs text-slate-500">No malicious capability indicators detected.</div>
           ) : (
             <div className="space-y-1.5 max-h-72 overflow-y-auto">
               {record.capabilities.map((c, i) => (
@@ -632,7 +632,7 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
           <input
             value={traceText}
             onChange={(e) => setTraceText(e.target.value)}
-            placeholder="Atau tempel log runtime (e.g. dst=198.51.100.77:8080 GET http://...)"
+            placeholder="Or paste runtime log (e.g. dst=198.51.100.77:8080 GET http://...)"
             className="flex-1 px-3 py-1.5 rounded bg-[#090C11] border border-white/[0.08] font-mono-tech text-[11px] text-slate-200"
           />
           <button

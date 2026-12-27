@@ -220,7 +220,7 @@ export function ArtifactNodePanel({ caseId, node, record, onRecordUpdated, onClo
       setUnpackMsg(
         count > 0
           ? `DAG diperbarui: ${count} payload ter-unpack (${updated.flow_graph.nodes.length} nodes).`
-          : `Selesai (${updated.unpack_attempts.length} strategi dicoba), belum menemukan payload plaintext.`
+          : `Completed (${updated.unpack_attempts.length} strategies tried), no plaintext payload recovered.`
       );
     } catch (err) {
       setUnpackMsg(err instanceof Error ? err.message : "Unpack request failed");
@@ -341,7 +341,7 @@ export function ArtifactNodePanel({ caseId, node, record, onRecordUpdated, onClo
         <section className="bg-[#121926] border border-white/[0.07] rounded-xl p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[10px] font-mono-tech tracking-wider text-slate-400 uppercase font-semibold">
-              Mau Apa &amp; Kemana?
+              Intent &amp; Target
             </span>
             {readableMeta?.mode && (
               <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/[0.07] font-mono-tech text-[9.5px] text-sky-300">

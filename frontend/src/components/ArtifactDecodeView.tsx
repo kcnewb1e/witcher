@@ -35,7 +35,7 @@ export function ArtifactDecodeView({ record }: Props) {
       <div className="flex items-center justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold text-slate-100">Strings, Deobfuscation &amp; Carved Payloads</h2>
-          <p className="text-[11px] text-slate-400">Semua layer decode dijalankan secara statis tanpa eksekusi kode.</p>
+          <p className="text-[11px] text-slate-400">All decoding layers run statically with zero code execution.</p>
         </div>
         <div className="relative w-64">
           <MagnifyingGlass className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -125,7 +125,7 @@ export function ArtifactDecodeView({ record }: Props) {
         </div>
         {record.decoded_layers.length === 0 ? (
           <div className="text-xs text-slate-500 bg-[#0E131D] border border-white/[0.06] rounded-lg p-3">
-            Tidak ditemukan layer obfuscation teks (Base64 / UTF-16LE / charCode / rot13).
+            No text obfuscation layers found (Base64 / UTF-16LE / charCode / rot13).
           </div>
         ) : (
           <div className="grid gap-2.5">
@@ -152,7 +152,7 @@ export function ArtifactDecodeView({ record }: Props) {
         </div>
         {record.xor_recovered.length === 0 ? (
           <div className="text-xs text-slate-500 bg-[#0E131D] border border-white/[0.06] rounded-lg p-3">
-            Tidak ditemukan string C2/shell terenkripsi XOR 1-byte.
+            No single-byte XOR C2/shell strings found.
           </div>
         ) : (
           <div className="bg-[#0E131D] border border-white/[0.06] rounded-lg overflow-hidden">
@@ -186,7 +186,7 @@ export function ArtifactDecodeView({ record }: Props) {
         </div>
         {record.embedded_carves.length === 0 ? (
           <div className="text-xs text-slate-500 bg-[#0E131D] border border-white/[0.06] rounded-lg p-3">
-            Tidak ditemukan file MZ/ELF/ZIP/PDF tersemat di offset internal.
+            No embedded MZ/ELF/ZIP/PDF signatures found at internal offsets.
           </div>
         ) : (
           <div className="grid sm:grid-cols-2 gap-2.5">
@@ -209,7 +209,7 @@ export function ArtifactDecodeView({ record }: Props) {
         <div className="text-xs font-semibold text-slate-200">High-Signal Strings ({filteredStrings.length})</div>
         <div className="bg-[#0E131D] border border-white/[0.06] rounded-lg p-3 font-mono-tech text-[11px] text-slate-300 space-y-1 max-h-72 overflow-y-auto">
           {filteredStrings.length === 0 ? (
-            <div className="text-slate-500">Tidak ada string cocok.</div>
+            <div className="text-slate-500">No matching strings.</div>
           ) : (
             filteredStrings.map((s, i) => (
               <div key={i} className="break-all border-b border-white/[0.03] pb-1">
