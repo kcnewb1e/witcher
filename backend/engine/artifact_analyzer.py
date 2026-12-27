@@ -50,6 +50,7 @@ from backend.analyzers.ioc_classifier import (
 )
 from backend.analyzers.kill_switch_hunter import hunt_kill_switches
 from backend.analyzers.packer_detector import detect_packer_and_blind_spots
+from backend.analyzers.java_class_analyzer import analyze_java_class_bytes
 from backend.analyzers.pe_analyzer import analyze_pe_bytes
 from backend.analyzers.vmp_emu_client import check_vmp_emu_availability, run_vmp_emulation
 from backend.analyzers.vmp_triage import run_vmp_static_triage
@@ -643,6 +644,29 @@ async def analyze_artifact_flow(
     # Generic scan for embedded exploit templates, miner configs, droppers, lures & garble
     if is_binary_fmt:
         _scan_embedded_templates_and_obf(raw, capabilities, decoded_layers, header_meta)
+
+    # Pure-Python JVM .class constant-pool extraction (zero external javap dependency)
+    if ecosystem == "java-class":
+        jc_meta = analyze_java_class_bytes(raw)
+        if jc_meta:
+            header_meta["java_class"] = {
+                "major_version": jc_meta["major_version"],
+                "minor_version": jc_meta["minor_version"],
+                "jdk_release": jc_meta["jdk_release"],
+                "constant_pool_count": jc_meta["constant_pool_count"],
+                "urls": jc_meta["urls"],
+                "commands": jc_meta["commands"],
+            }
+            decoded_layers.append(
+                ArtifactDecodedLayer(
+                    layer=f"JVM Constant Pool ({jc_meta['jdk_release']})",
+                    source_ref=f"cp_count={jc_meta['constant_pool_count']}",
+                    output=jc_meta["formatted_layer"],
+                    encoding="jvm-bytecode",
+                    nested_depth=1,
+                )
+            )
+            ascii_strings = list(dict.fromkeys(jc_meta["top_strings"] + ascii_strings))
 
     # Always run safe blob checks & obfuscated string-table recovery on binaries / unknown files
     xor_hits = hunt_xor_strings(raw) if (is_binary_fmt or ecosystem == "unknown") else []

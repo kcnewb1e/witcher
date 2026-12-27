@@ -9,6 +9,45 @@ from backend.engine.ai_scorer import _extract_json_payload, _get_runtime_config,
 from backend.engine.models import ForensicGraph
 
 
+def _build_recommended_next_steps(
+    ecosystem: str,
+    packed_suspect: bool,
+    facts: Dict[str, Any],
+) -> List[str]:
+    """Generate deterministic, evidence-backed DFIR follow-up steps."""
+    steps: List[str] = []
+    urls = [str(u) for u in (facts.get("embedded_urls") or []) if u and "upx.sf.net" not in str(u).lower()]
+    ips = [str(i) for i in (facts.get("embedded_ips") or []) if i]
+    caps_text = " ".join(str(c) for c in (facts.get("capabilities") or [])).lower()
+
+    if urls:
+        steps.append(f"Cari log DNS/Proxy/TLS untuk URL/host terdeteksi: {', '.join(urls[:3])}")
+    if ips:
+        steps.append(f"Cari koneksi keluar (firewall/NetFlow/Zeek conn.log) ke IP: {', '.join(ips[:3])}")
+    if "teamcity" in caps_text or "cve-2026-63077" in caps_text:
+        steps.append("Audit log JetBrains TeamCity (/app/agents/v1/commands/error) dan cari webshell .jspws (CVE-2026-63077).")
+    if "xmrig" in caps_text:
+        steps.append("Periksa proses CPU tinggi, rdmsr/wrmsr, dan konfigurasi pool/wallet runtime di memori/host terdampak.")
+    if "clickfix" in caps_text:
+        steps.append("Cari beacon HTTP GET /*/b.gif?e= pada proxy/WAF untuk mendeteksi korban lure ClickFix.")
+    if "garble" in caps_text or (packed_suspect and not urls and not ips):
+        steps.append("Kumpulkan trace jaringan runtime (Zeek/PCAP/MITMProxy) karena konfigurasi C2 kemungkinan diinjeksi saat runtime.")
+    if ecosystem == "android-apk" and not urls and not ips:
+        steps.append("Periksa asset terenkripsi dan jalankan sandbox Android terisolasi untuk menangkap endpoint stage-2.")
+    return steps[:5]
+
+
+def _validate_ai_text_against_facts(text: str, ecosystem: str, facts: Dict[str, Any]) -> str:
+    """Guard against common LLM hallucinations (e.g. claiming Mach-O on non-Mach-O samples)."""
+    if not text:
+        return text
+    low = text.lower()
+    caps_low = " ".join(str(c) for c in (facts.get("capabilities") or [])).lower()
+    if "mach-o" in low and ecosystem != "macho" and "mach-o" not in caps_low:
+        return f"{text} [Guardrail: klaim Mach-O belum terverifikasi oleh header artefak]."
+    return text
+
+
 async def enrich_artifact_with_ai(
     filename: str,
     file_kind: str,
@@ -80,14 +119,26 @@ async def enrich_artifact_with_ai(
         if not isinstance(parsed, dict):
             return default_what_is_it, default_what_it_does, default_what_is_it, "heuristic"
 
-        what_is = str(parsed.get("what_is_it") or default_what_is_it).strip()[:400] or default_what_is_it
+        what_is = _validate_ai_text_against_facts(
+            str(parsed.get("what_is_it") or default_what_is_it).strip()[:400] or default_what_is_it,
+            ecosystem,
+            facts,
+        )
         what_does_raw = parsed.get("what_it_does")
         what_does = (
             [str(s).strip()[:220] for s in what_does_raw if str(s).strip()][:8]
             if isinstance(what_does_raw, list) and what_does_raw
-            else default_what_it_does
+            else list(default_what_it_does)
         )
-        summary = str(parsed.get("summary") or what_is).strip()[:550] or what_is
+        for ns in _build_recommended_next_steps(ecosystem, packed_suspect, facts):
+            line = f"[Next Step] {ns}"
+            if line not in what_does and len(what_does) < 10:
+                what_does.append(line)
+        summary = _validate_ai_text_against_facts(
+            str(parsed.get("summary") or what_is).strip()[:550] or what_is,
+            ecosystem,
+            facts,
+        )
 
         engine_label = get_active_engine_label(cfg)
         by_id = {n.id: n for n in flow_graph.nodes}

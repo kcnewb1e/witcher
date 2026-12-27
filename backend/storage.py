@@ -6,6 +6,7 @@ Strictly excludes SSH passwords, private keys, and API tokens.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -604,28 +605,47 @@ class WitcherStore:
         blob_dir.mkdir(parents=True, exist_ok=True)
         return blob_dir / f"{safe_id}.bin"
 
+    def _cas_blob_path(self, sha256: str) -> Path:
+        digest = "".join(ch for ch in (sha256 or "").lower() if ch in "0123456789abcdef")
+        if len(digest) != 64:
+            digest = hashlib.sha256(digest.encode("utf-8")).hexdigest()
+        cas_dir = self.db_path.parent / "artifact_blobs" / "sha256" / digest[:2]
+        cas_dir.mkdir(parents=True, exist_ok=True)
+        return cas_dir / f"{digest}.bin"
+
     def save_artifact_blob(self, case_id: str, raw: bytes) -> Path:
+        """Store blob using SHA-256 content-addressed deduplication with per-case pointer."""
+        digest = hashlib.sha256(raw).hexdigest()
+        cas_path = self._cas_blob_path(digest)
+        if not cas_path.exists():
+            cas_path.write_bytes(raw)
+            try:
+                os.chmod(cas_path, 0o400)
+            except OSError:
+                pass
+        ptr_path = self.artifact_blob_path(case_id).with_suffix(".bin.sha256")
+        ptr_path.write_text(digest, encoding="utf-8")
+        return cas_path
+
+    def load_artifact_blob(self, case_id: str) -> Optional[bytes]:
+        # 1. Backward-compatible fallback for legacy per-case raw blobs
         path = self.artifact_blob_path(case_id)
         if path.exists():
             try:
-                os.chmod(path, 0o600)
+                return path.read_bytes()
             except OSError:
-                pass
-        path.write_bytes(raw)
-        try:
-            os.chmod(path, 0o400)
-        except OSError:
-            pass
-        return path
-
-    def load_artifact_blob(self, case_id: str) -> Optional[bytes]:
-        path = self.artifact_blob_path(case_id)
-        if not path.exists():
-            return None
-        try:
-            return path.read_bytes()
-        except OSError:
-            return None
+                return None
+        # 2. Content-addressed pointer lookup (deduplicated storage)
+        ptr_path = path.with_suffix(".bin.sha256")
+        if ptr_path.exists():
+            try:
+                digest = ptr_path.read_text(encoding="utf-8").strip()
+                cas_path = self._cas_blob_path(digest)
+                if cas_path.exists():
+                    return cas_path.read_bytes()
+            except OSError:
+                return None
+        return None
 
     def find_artifacts_by_sha256(self, sha256: str) -> List[Dict[str, Any]]:
         with self._connect() as conn:
