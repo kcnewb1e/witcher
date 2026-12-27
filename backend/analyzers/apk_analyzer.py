@@ -82,6 +82,43 @@ _KNOWN_BRAND_CERT_HINTS = (
     "paypal", "google", "meta", "whatsapp", "telegram", "bank", "gov", "tax",
 )
 
+_BYPASS_METHOD_SIGNATURES: Tuple[Tuple[str, str], ...] = (
+    ("applyInstallerUidSpoof", "Installer UID spoofing"),
+    ("applyPlayOriginSpoof", "Play Store origin spoofing"),
+    ("applySilentInstall", "Silent background APK install"),
+    ("nukeVerifierCache", "Play Protect / verifier cache wipe"),
+    ("askVpnAndInstall", "Local VPN tunnel during install (bypass check)"),
+)
+
+_ANTI_EMU_SIGNATURES: Tuple[str, ...] = (
+    "/dev/socket/qemud",
+    "com.bluestacks.home",
+    "/system/bin/nox-prop",
+    "/system/bin/qemu-props",
+    "libc_malloc_debug_qemu.so",
+    "com.topjohnwu.magisk",
+    "com.koushikdutta.superuser",
+    "isNativeDebuggerPresent",
+    "NativeGuard",
+)
+
+_PLAY_LURE_SIGNATURES: Tuple[str, ...] = (
+    "buildPlayStoreLayout",
+    "Update Available",
+    "download the latest version",
+    "Ratings and reviews are verified",
+)
+
+_DECRYPT_ROUTINE_SIGNATURES: Tuple[str, ...] = (
+    "getDecryptionCipher",
+    "javaDecrypt",
+    "BUILD_SALT",
+    "pKey",
+)
+
+_IP_LIT_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+_KEY_CAND_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,48}$")
+
 _URL_RE = re.compile(rb"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{6,140}")
 _PKG_RE = re.compile(rb"L([a-z][a-z0-9_]*(?:/[a-z][a-z0-9_]*){2,6})/")
 _BENIGN_URL_HOSTS = (
@@ -100,7 +137,44 @@ def _bytes_entropy(buf: bytes) -> float:
         return 0.0
     counts = collections.Counter(buf)
     n = float(len(buf))
-    return round(-sum((v / n) * math.log2(v / n) for v in counts.values()), 4)
+    val = -sum((v / n) * math.log2(v / n) for v in counts.values())
+    return round(val + 0.0, 4)
+
+
+def _parse_dex_strings(data: bytes, max_strings: int = 4000) -> List[str]:
+    """Parse exact DEX string_ids table (ULEB128-prefixed MUTF-8 strings)."""
+    if len(data) < 112 or data[:4] != b"dex\n":
+        return []
+    import struct
+
+    try:
+        string_ids_size, string_ids_off = struct.unpack_from("<II", data, 56)
+    except Exception:
+        return []
+    if string_ids_size <= 0 or string_ids_off + min(string_ids_size, max_strings) * 4 > len(data):
+        return []
+    out: List[str] = []
+    limit = min(string_ids_size, max_strings)
+    for i in range(limit):
+        try:
+            off = struct.unpack_from("<I", data, string_ids_off + i * 4)[0]
+            if off >= len(data):
+                continue
+            pos = off
+            # Skip ULEB128 utf16_size (bounded)
+            steps = 0
+            while pos < len(data) and (data[pos] & 0x80) and steps < 5:
+                pos += 1
+                steps += 1
+            pos += 1
+            if pos >= len(data):
+                continue
+            end = data.find(b"\x00", pos, min(len(data), pos + 512))
+            if end != -1:
+                out.append(data[pos:end].decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+    return out
 
 
 def is_apk_bytes(raw: bytes) -> bool:
@@ -286,6 +360,12 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
         seen_urls = set()
         asset_refs_in_dex: List[str] = []
         asset_names_low = {pathlib.PurePosixPath(a.filename).name.lower(): a.filename for a in asset_entries}
+        dex_key_candidates: List[str] = []
+        dex_decrypt_routines: List[str] = []
+        dex_bypass_hits: List[str] = []
+        dex_anti_emu_hits: List[str] = []
+        dex_lure_hits: List[str] = []
+        dex_internal_ips: List[str] = []
 
         dex_bytes_scanned = 0
         for d_info in sorted(dex_entries, key=lambda x: x.filename):
@@ -309,6 +389,33 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
                     note=f"Magic={d_raw[:8].decode('ascii', errors='ignore').strip()}" if magic_ok else "Invalid DEX header",
                 )
             )
+
+            # Exact DEX string table forensic extraction
+            d_strings = _parse_dex_strings(d_raw) if magic_ok else []
+            for s in d_strings:
+                for sig, desc in _BYPASS_METHOD_SIGNATURES:
+                    if sig in s and f"{sig} ({desc})" not in dex_bypass_hits:
+                        dex_bypass_hits.append(f"{sig} ({desc})")
+                for sig in _ANTI_EMU_SIGNATURES:
+                    if sig in s and sig not in dex_anti_emu_hits:
+                        dex_anti_emu_hits.append(sig)
+                for sig in _PLAY_LURE_SIGNATURES:
+                    if sig.lower() in s.lower() and sig not in dex_lure_hits:
+                        dex_lure_hits.append(sig)
+                for sig in _DECRYPT_ROUTINE_SIGNATURES:
+                    if s == sig and sig not in dex_decrypt_routines:
+                        dex_decrypt_routines.append(sig)
+                if _IP_LIT_RE.match(s) and s not in ("0.0.0.0", "127.0.0.1") and s not in dex_internal_ips:
+                    dex_internal_ips.append(s)
+                if (
+                    _KEY_CAND_RE.match(s)
+                    and not s.startswith(("L", "com_", "android_", "androidx_", "ACCESS_", "BIND_", "SYSTEM_", "REQUEST_", "RECEIVE_", "READ_", "WRITE_", "INSTALL_", "TARGET_", "ACTION_", "KEY_"))
+                    and any(ch.islower() for ch in s)
+                    and any(ch.isupper() for ch in s)
+                    and any(ch.isdigit() for ch in s)
+                    and f"{d_info.filename}:{s}" not in dex_key_candidates
+                ):
+                    dex_key_candidates.append(f"{d_info.filename}:{s}")
 
             # Package candidates (skip standard android/kotlin/java namespaces)
             for pm in _PKG_RE.findall(d_raw):
@@ -468,6 +575,54 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
                 encoding="High-Entropy Blob (Static Blind Spot)",
                 source_ref=blind_spots[0]["entry"],
                 output="\n".join(lines),
+            )
+        )
+
+    # 8. DEX string table forensic intel (salts/keys, Play Protect bypass, lure, anti-emulator, local VPN IPs)
+    intel_lines: List[str] = []
+    if dex_decrypt_routines:
+        intel_lines.append("Decrypt routines: " + ", ".join(dex_decrypt_routines))
+    if dex_key_candidates:
+        intel_lines.append("Key / salt candidates:\n  - " + "\n  - ".join(dex_key_candidates[:10]))
+    if dex_bypass_hits:
+        intel_lines.append("Play Protect / Installer bypass:\n  - " + "\n  - ".join(dex_bypass_hits))
+        capabilities.append(
+            ArtifactCapability(
+                indicator="installer_playprotect_bypass",
+                capability=f"Installer / Play Protect bypass methods ({len(dex_bypass_hits)}): {', '.join(h.split(' (')[0] for h in dex_bypass_hits[:5])}",
+                category="evasion",
+                mitre="T1516",
+            )
+        )
+    if dex_lure_hits:
+        intel_lines.append("Fake Play Store / Update lure:\n  - " + "\n  - ".join(dex_lure_hits))
+        capabilities.append(
+            ArtifactCapability(
+                indicator="fake_play_store_lure",
+                capability=f"Fake Google Play Store update lure ({', '.join(dex_lure_hits[:4])})",
+                category="evasion",
+                mitre="T1660",
+            )
+        )
+    if dex_anti_emu_hits:
+        intel_lines.append("Anti-emulator / Anti-root checks:\n  - " + "\n  - ".join(dex_anti_emu_hits))
+        capabilities.append(
+            ArtifactCapability(
+                indicator="android_anti_emu_root",
+                capability=f"Anti-emulator / anti-root checks ({len(dex_anti_emu_hits)}): {', '.join(dex_anti_emu_hits[:5])}",
+                category="evasion",
+                mitre="T1633",
+            )
+        )
+    if dex_internal_ips:
+        intel_lines.append("Internal / VPN tunnel IPs (non-C2): " + ", ".join(dex_internal_ips))
+    if intel_lines:
+        decoded_layers.append(
+            ArtifactDecodedLayer(
+                layer="DEX Forensic Strings & Evasion Intel",
+                encoding="DEX string_ids Table (MUTF-8)",
+                source_ref="classes*.dex",
+                output="\n".join(intel_lines),
             )
         )
 
