@@ -475,7 +475,10 @@ def run_auto_unpack(
                         if info.file_size > MAX_UNPACK_OUT:
                             continue
                         try:
-                            member_bytes = zf.read(info)
+                            with zf.open(info) as fh:
+                                member_bytes = fh.read(MAX_UNPACK_OUT + 1)
+                            if len(member_bytes) > MAX_UNPACK_OUT:
+                                continue
                             if _classify_unpacked_bytes(member_bytes):
                                 _record_success("base64_zip_member", info.filename, member_bytes, hex(pos), "base64+zip", overall_ent)
                         except Exception:

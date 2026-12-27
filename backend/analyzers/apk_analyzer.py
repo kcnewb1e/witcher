@@ -1,7 +1,8 @@
-"""Pure-Python read-only Android APK / DEX / AXML static analyzer.
+"""Read-only Android APK / DEX / AXML static analyzer.
 
 Zero sample execution: uses Python zipfile (read-only) + optional openssl pkcs7
-for certificate metadata extraction. Never invokes apktool, jadx, or aapt on host.
+for certificate metadata extraction, plus optional static decompilation fallbacks
+(jadx --no-res / dexdump -d) when installed on the host.
 """
 
 from __future__ import annotations
@@ -486,7 +487,10 @@ def _summarize_decrypted_stage2(stage2_raw: bytes, method_desc: str, source_entr
             nested_handles: List[zipfile.ZipFile] = []
             for na in nested_apks[:1]:
                 try:
-                    nbytes = z2.read(na.filename)
+                    with z2.open(na.filename) as nfh:
+                        nbytes = nfh.read(50 * 1024 * 1024 + 1)
+                    if len(nbytes) > 50 * 1024 * 1024:
+                        continue
                     nz = zipfile.ZipFile(io.BytesIO(nbytes), "r")
                     nested_handles.append(nz)
                     target_zips.append((na.filename, nz))
@@ -510,8 +514,11 @@ def _summarize_decrypted_stage2(stage2_raw: bytes, method_desc: str, source_entr
                         certs = [i.filename for i in zinfos if i.filename.upper().startswith("META-INF/") and i.filename.upper().endswith((".RSA", ".DSA", ".EC"))]
                         if certs:
                             try:
-                                ci = _parse_pkcs7_cert(zcur.read(certs[0]), certs[0])
-                                out["cert_subject"] = str(ci.get("subject") or "")
+                                with zcur.open(certs[0]) as cfh:
+                                    c_raw = cfh.read(1024 * 1024 + 1)
+                                if len(c_raw) <= 1024 * 1024:
+                                    ci = _parse_pkcs7_cert(c_raw, certs[0])
+                                    out["cert_subject"] = str(ci.get("subject") or "")
                             except Exception:
                                 pass
                     for di in dex_infos[:6]:
@@ -736,7 +743,10 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
         # 1. Signing certificate
         if cert_entries:
             try:
-                cert_raw = zf.read(cert_entries[0].filename)
+                with zf.open(cert_entries[0].filename) as cfh:
+                    cert_raw = cfh.read(1024 * 1024 + 1)
+                if len(cert_raw) > 1024 * 1024:
+                    raise ValueError("Certificate entry exceeds 1 MB safety cap")
                 signature_info = _parse_pkcs7_cert(cert_raw, cert_entries[0].filename)
                 sections.append(
                     ArtifactSectionInfo(

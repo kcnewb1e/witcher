@@ -289,9 +289,9 @@ export function App() {
               "divider",
               { id: "upload", label: "Analyze New File", tag: "Upload", active: showDropModal, onClick: () => setShowDropModal(true), Icon: Lightning },
               { id: "ai", label: "AI Engine Config", tag: aiConfig?.mode === "external_cloud" ? "Cloud" : "Local", active: aiSettingsOpen, onClick: () => setAiSettingsOpen(true), Icon: Cpu },
-              { id: "pdf", label: "Export PDF Report", tag: "PDF", active: false, onClick: () => handleExportArtifactReport("pdf"), Icon: FileText },
-              { id: "md", label: "Export Markdown", tag: "MD", active: false, onClick: () => handleExportArtifactReport("md"), Icon: FileText },
-              { id: "json", label: "Export JSON", tag: "JSON", active: false, onClick: handleExportJson, Icon: FileCode },
+              { id: "pdf", label: "Export PDF Report", tag: "PDF", active: false, disabled: !activeArtifact, onClick: () => activeArtifact && handleExportArtifactReport("pdf"), Icon: FileText },
+              { id: "md", label: "Export Markdown", tag: "MD", active: false, disabled: !activeArtifact, onClick: () => activeArtifact && handleExportArtifactReport("md"), Icon: FileText },
+              { id: "json", label: "Export JSON", tag: "JSON", active: false, disabled: !activeArtifact, onClick: () => activeArtifact && handleExportJson(), Icon: FileCode },
             ] as const
           ).map((item, idx) =>
             item === "divider" ? (
@@ -300,8 +300,9 @@ export function App() {
               <button
                 key={item.id}
                 onClick={item.onClick}
+                disabled={"disabled" in item && item.disabled}
                 aria-label={item.label}
-                className={`group relative w-9 h-9 rounded-lg flex items-center justify-center transition ${
+                className={`group relative w-9 h-9 rounded-lg flex items-center justify-center transition disabled:opacity-35 disabled:cursor-not-allowed ${
                   item.active ? "bg-[#1B2336] text-sky-400" : "text-slate-400 hover:text-slate-100 hover:bg-white/[0.06]"
                 }`}
               >
@@ -361,6 +362,7 @@ export function App() {
                     {selectedArtifactNode && (
                       <DrawerErrorBoundary onReset={() => setSelectedArtifactNode(null)}>
                         <ArtifactNodePanel
+                          key={`${activeArtifact.case_id}:${selectedArtifactNode.id}`}
                           caseId={activeArtifact.case_id}
                           node={selectedArtifactNode}
                           record={activeArtifact}

@@ -75,6 +75,7 @@ export function ArtifactDropzone({ onAnalyzed, compact = false, onCancel }: Prop
   function handleDrop(e: React.DragEvent) {
     e.preventDefault();
     setDragOver(false);
+    if (busy) return;
     const f = e.dataTransfer.files?.[0];
     if (f) {
       setTab("file");
@@ -147,6 +148,7 @@ export function ArtifactDropzone({ onAnalyzed, compact = false, onCancel }: Prop
               onChange={(e) => {
                 const f = e.target.files?.[0];
                 if (f) setSelectedFile(f);
+                e.currentTarget.value = "";
               }}
             />
             {selectedFile ? (

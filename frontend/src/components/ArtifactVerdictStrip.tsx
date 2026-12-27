@@ -213,7 +213,10 @@ export function ArtifactVerdictStrip({ record, onRecordUpdated }: Props) {
             </div>
           )}
           <button
-            onClick={() => setExpanded((v) => !v)}
+            onClick={() => {
+              setToolsOpen(false);
+              setExpanded((v) => !v);
+            }}
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#151C2B] border border-white/[0.08] hover:border-sky-600 text-[10.5px] font-mono-tech text-sky-300 hover:text-sky-200 shrink-0"
           >
             <span>{expanded ? "Collapse" : `Expand ${record.what_it_does.length} steps`}</span>

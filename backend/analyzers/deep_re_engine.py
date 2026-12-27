@@ -255,8 +255,9 @@ def find_import_xrefs_r2(raw: bytes, filename: str = "artifact.bin") -> Dict[str
                 continue
             name = str(imp.get("name") or "")
             lib = str(imp.get("libname") or "")
-            if name in _SINK_API_TOKENS:
-                sym = f"sym.imp.{lib}_{name}" if lib else f"sym.imp.{name}"
+            if name in _SINK_API_TOKENS and re.fullmatch(r"[A-Za-z0-9._-]+", name):
+                safe_lib = lib if re.fullmatch(r"[A-Za-z0-9._-]+", lib) else ""
+                sym = f"sym.imp.{safe_lib}_{name}" if safe_lib else f"sym.imp.{name}"
                 target_imps.append((name, _SINK_API_TOKENS[name], sym))
 
         cmds = ["aaa"]

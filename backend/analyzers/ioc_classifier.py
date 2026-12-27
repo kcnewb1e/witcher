@@ -223,14 +223,11 @@ def defang_indicator(value: str) -> str:
     v = (value or "").strip()
     if not v:
         return v
-    if v.lower().startswith("https://"):
-        rest = v[8:]
-        host_part, sep, path_part = rest.partition("/")
-        return f"hxxps://{host_part.replace('.', '[.]')}{sep}{path_part}"
-    if v.lower().startswith("http://"):
-        rest = v[7:]
-        host_part, sep, path_part = rest.partition("/")
-        return f"hxxp://{host_part.replace('.', '[.]')}{sep}{path_part}"
+    for scheme, repl in (("https://", "hxxps://"), ("http://", "hxxp://"), ("wss://", "wxxss://"), ("ws://", "wxxs://")):
+        if v.lower().startswith(scheme):
+            rest = v[len(scheme):]
+            host_part, sep, path_part = rest.partition("/")
+            return f"{repl}{host_part.replace('.', '[.]')}{sep}{path_part}"
     if ":" in v and v.count(".") == 3:
         ip_p, port_p = v.split(":", 1)
         return f"{ip_p.replace('.', '[.]')}:{port_p}"

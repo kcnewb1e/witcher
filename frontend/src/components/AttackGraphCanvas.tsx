@@ -1019,18 +1019,6 @@ export const AttackGraphCanvas: React.FC<Props> = ({
                   </button>
                 );
               })}
-              <button
-                onClick={() => setCopilotOpen((v) => !v)}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border transition ${
-                  copilotOpen
-                    ? "bg-violet-950/70 border-violet-400 text-violet-100 font-semibold"
-                    : "bg-[#141A26] border-[#242D40] text-slate-300 hover:border-violet-400/60"
-                }`}
-                title="Open Evidence-Grounded Forensic AI Copilot"
-              >
-                <Sparkle weight="duotone" className="w-3 h-3 text-violet-300" />
-                <span>Copilot</span>
-              </button>
             </>
           ) : (
             <>

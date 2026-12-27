@@ -33,11 +33,10 @@ def test_normalize_zeek_tsv_and_jsonl() -> None:
         "1700000000.0\t195.160.221.203\t8080\tc2.example.invalid\t/b.gif?e=copy\n"
     )
     out_tsv = normalize_runtime_trace(tsv, "http.log")
-    assert "id.resp_h=195.160.221.203" in out_tsv
-    assert "host=c2.example.invalid" in out_tsv
-    assert "uri=/b.gif?e=copy" in out_tsv
+    assert "dst=195.160.221.203:8080" in out_tsv
+    assert "http://c2.example.invalid/b.gif?e=copy" in out_tsv
 
     jsonl = json.dumps({"id.resp_h": "203.0.113.5", "id.resp_p": 443, "server_name": "runtime-c2.example"})
     out_json = normalize_runtime_trace(jsonl, "ssl.log")
-    assert "id.resp_h=203.0.113.5" in out_json
+    assert "dst=203.0.113.5:443" in out_json
     assert "server_name=runtime-c2.example" in out_json

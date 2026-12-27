@@ -1226,13 +1226,22 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
 </html>"""
 
 
+def _safe_pdf_url_fetcher(url: str):
+    """Block external HTTP/HTTPS/file fetches during PDF rendering (defense-in-depth)."""
+    if url and url.startswith("data:image/"):
+        from weasyprint import default_url_fetcher
+
+        return default_url_fetcher(url)
+    raise ValueError(f"Blocked external resource fetch in PDF renderer: {url[:80]}")
+
+
 def generate_artifact_pdf(rec: Dict[str, Any]) -> bytes:
     html_str = generate_artifact_html(rec)
     try:
         from weasyprint import HTML
 
         buf = io.BytesIO()
-        HTML(string=html_str).write_pdf(buf)
+        HTML(string=html_str, url_fetcher=_safe_pdf_url_fetcher).write_pdf(buf)
         return buf.getvalue()
     except Exception:
         # Fallback minimal PDF via reportlab when Pango/WeasyPrint libs are missing locally

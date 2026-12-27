@@ -1572,6 +1572,15 @@ table.data-table tr:nth-child(even) td { background: #FAFBFC; }
     return "".join(parts)
 
 
+def _safe_pdf_url_fetcher(url: str):
+    """Block external HTTP/HTTPS/file fetches during PDF rendering (defense-in-depth)."""
+    if url and url.startswith("data:image/"):
+        from weasyprint import default_url_fetcher  # type: ignore
+
+        return default_url_fetcher(url)
+    raise ValueError(f"Blocked external resource fetch in PDF renderer: {url[:80]}")
+
+
 def generate_pdf_report(
     graph: ForensicGraph,
     compliance: ComplianceSummary,
@@ -1583,7 +1592,7 @@ def generate_pdf_report(
     try:
         from weasyprint import HTML  # type: ignore
 
-        return HTML(string=html_doc).write_pdf()
+        return HTML(string=html_doc, url_fetcher=_safe_pdf_url_fetcher).write_pdf()
     except Exception:
         return _render_reportlab_pdf(graph, compliance, opts)
 

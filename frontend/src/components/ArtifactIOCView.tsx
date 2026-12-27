@@ -21,19 +21,21 @@ const CAT_BADGE: Record<string, { label: string; cls: string }> = {
 };
 
 function defangLocal(val: string): string {
-  if (val.startsWith("https://")) {
-    const rest = val.slice(8);
-    const i = rest.indexOf("/");
-    const host = i >= 0 ? rest.slice(0, i) : rest;
-    const path = i >= 0 ? rest.slice(i) : "";
-    return `hxxps://${host.replace(/\./g, "[.]")}${path}`;
-  }
-  if (val.startsWith("http://")) {
-    const rest = val.slice(7);
-    const i = rest.indexOf("/");
-    const host = i >= 0 ? rest.slice(0, i) : rest;
-    const path = i >= 0 ? rest.slice(i) : "";
-    return `hxxp://${host.replace(/\./g, "[.]")}${path}`;
+  const lower = val.toLowerCase();
+  const pairs: Array<[string, string]> = [
+    ["https://", "hxxps://"],
+    ["http://", "hxxp://"],
+    ["wss://", "wxxss://"],
+    ["ws://", "wxxs://"],
+  ];
+  for (const [scheme, repl] of pairs) {
+    if (lower.startsWith(scheme)) {
+      const rest = val.slice(scheme.length);
+      const i = rest.indexOf("/");
+      const host = i >= 0 ? rest.slice(0, i) : rest;
+      const path = i >= 0 ? rest.slice(i) : "";
+      return `${repl}${host.replace(/\./g, "[.]")}${path}`;
+    }
   }
   return val.replace(/\./g, "[.]");
 }

@@ -37,7 +37,10 @@ def correlate_artifact_cases(store: WitcherStore, case_id: str) -> Dict[str, Any
         oid = str(other_raw.get("case_id") or "")
         if not oid or oid == case_id:
             continue
-        other = ArtifactFlowRecord(**other_raw)
+        try:
+            other = ArtifactFlowRecord(**other_raw)
+        except Exception:
+            continue
         reasons: List[str] = []
         if other.sha256 and other.sha256 == target.sha256:
             reasons.append("exact_sha256")

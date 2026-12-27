@@ -16,11 +16,11 @@ def normalize_runtime_trace(raw_text: str, filename: str = "") -> str:
         return ""
     lower_name = (filename or "").lower()
 
-    # 1. HAR (HTTP Archive JSON)
-    if lower_name.endswith(".har") or ('"log"' in txt[:400] and '"entries"' in txt[:1200]):
+    # 1. HAR (HTTP Archive JSON) - parse JSON directly instead of short prefix slice
+    if lower_name.endswith(".har") or txt.startswith("{"):
         try:
             obj = json.loads(txt)
-            entries = (obj.get("log") or {}).get("entries") or []
+            entries = (obj.get("log") or {}).get("entries") or [] if isinstance(obj, dict) else []
             lines: List[str] = []
             seen: Set[str] = set()
             for ent in entries[:500]:
@@ -31,24 +31,33 @@ def normalize_runtime_trace(raw_text: str, filename: str = "") -> str:
                     seen.add(url)
                     lines.append(f"HAR {req.get('method', 'GET')} {url}" + (f" dst={ip}" if ip else ""))
             if lines:
-                return "\n".join(lines) + "\n" + txt[:4000]
+                return "\n".join(lines)
         except Exception:
             pass
 
     # 2. Zeek TSV (#fields header)
-    if "#fields" in txt[:1024]:
+    if "#fields" in txt[:2048]:
         fields: List[str] = []
         lines = []
         for raw_line in txt.splitlines():
-            if raw_line.startswith("#fields"):
-                fields = raw_line.split("\t")[1:]
+            clean_line = raw_line.rstrip("\r")
+            if clean_line.startswith("#fields"):
+                fields = clean_line.split("\t")[1:]
                 continue
-            if raw_line.startswith("#") or not fields:
+            if clean_line.startswith("#") or not fields:
                 continue
-            cols = raw_line.split("\t")
+            cols = clean_line.split("\t")
             row = dict(zip(fields, cols))
             parts: List[str] = []
-            for k in ("id.resp_h", "id.resp_p", "host", "uri", "server_name", "query"):
+            ip = (row.get("id.resp_h") or "").strip()
+            port = (row.get("id.resp_p") or "").strip()
+            if ip and ip != "-":
+                parts.append(f"dst={ip}:{port}" if port and port != "-" else f"dst={ip}")
+            host = (row.get("host") or "").strip()
+            uri = (row.get("uri") or "").strip()
+            if host and host != "-":
+                parts.append(f"http://{host}{uri if uri and uri != '-' else ''}")
+            for k in ("server_name", "query"):
                 v = (row.get(k) or "").strip()
                 if v and v != "-":
                     parts.append(f"{k}={v}")
@@ -67,9 +76,17 @@ def normalize_runtime_trace(raw_text: str, filename: str = "") -> str:
             row = json.loads(s)
         except Exception:
             continue
-        if any(k in row for k in ("id.resp_h", "server_name", "host", "uri", "query")):
+        if isinstance(row, dict) and any(k in row for k in ("id.resp_h", "server_name", "host", "uri", "query")):
             parts = []
-            for k in ("id.resp_h", "id.resp_p", "host", "uri", "server_name", "query"):
+            ip = str(row.get("id.resp_h") or "").strip()
+            port = str(row.get("id.resp_p") or "").strip()
+            if ip and ip != "-":
+                parts.append(f"dst={ip}:{port}" if port and port != "-" else f"dst={ip}")
+            host = str(row.get("host") or "").strip()
+            uri = str(row.get("uri") or "").strip()
+            if host and host != "-":
+                parts.append(f"http://{host}{uri if uri and uri != '-' else ''}")
+            for k in ("server_name", "query"):
                 v = str(row.get(k) or "").strip()
                 if v and v != "-":
                     parts.append(f"{k}={v}")

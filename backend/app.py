@@ -103,10 +103,12 @@ def require_api_token(authorization: Optional[str] = Header(default=None)) -> No
     if os.getenv("WITCHER_ALLOW_UNAUTH_LOCAL", "").strip().lower() in ("1", "true", "yes"):
         return
     bind_host = os.getenv("WITCHER_HOST", "127.0.0.1").strip().lower()
-    if bind_host not in ("127.0.0.1", "localhost", "::1", ""):
+    bind_addr = os.getenv("WITCHER_BIND_ADDR", "127.0.0.1").strip().lower()
+    loopback = ("127.0.0.1", "localhost", "::1", "")
+    if bind_host not in loopback or bind_addr not in loopback:
         raise HTTPException(
             status_code=503,
-            detail="WITCHER_API_TOKEN wajib diset saat server di-expose ke non-loopback interface.",
+            detail="WITCHER_API_TOKEN is required when exposing Witcher on a non-loopback interface.",
         )
 
 
@@ -480,10 +482,12 @@ async def analyze_case_artifact_endpoint(
         raise HTTPException(status_code=404, detail="Case not found")
     if file is not None:
         raw = await _read_upload_bounded(file, MAX_ARTIFACT_BYTES, "Artifact sample")
-        target_name = file.filename or filename or "artifact.bin"
+        target_name = os.path.basename(file.filename or filename or "artifact.bin") or "artifact.bin"
     elif code_snippet and code_snippet.strip():
+        if len(code_snippet) > 2 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="code_snippet exceeds 2 MB limit")
         raw = code_snippet.encode("utf-8", errors="replace")
-        target_name = (filename or "snippet.txt").strip() or "snippet.txt"
+        target_name = os.path.basename((filename or "snippet.txt").strip()) or "snippet.txt"
     else:
         raise HTTPException(status_code=400, detail="Upload an artifact file or provide code_snippet")
     try:
@@ -1051,6 +1055,8 @@ async def analyze_standalone_artifact(
         raw = await _read_upload_bounded(file, MAX_ARTIFACT_BYTES, "Artifact sample")
         target_name = os.path.basename(file.filename or filename or "artifact.bin") or "artifact.bin"
     elif code_snippet and code_snippet.strip():
+        if len(code_snippet) > 2 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="code_snippet exceeds 2 MB limit")
         raw = code_snippet.encode("utf-8", errors="replace")
         target_name = os.path.basename((filename or "snippet.txt").strip()) or "snippet.txt"
     else:
@@ -1241,6 +1247,8 @@ def compare_artifacts_endpoint(req: Dict[str, Any]) -> Dict[str, Any]:
 
     case_a = str(req.get("case_a") or "").strip()
     case_b = str(req.get("case_b") or "").strip()
+    if not case_a or not case_b or case_a == case_b:
+        raise HTTPException(status_code=400, detail="Provide two distinct non-empty case_a and case_b IDs")
     store = get_store()
     data_a = store.get_artifact_case(case_a)
     data_b = store.get_artifact_case(case_b)
@@ -1265,6 +1273,8 @@ async def upload_dynamic_trace_endpoint(
         txt = raw.decode("utf-8", errors="replace")
         tname = os.path.basename(file.filename or "trace.log")
     elif trace_text and trace_text.strip():
+        if len(trace_text) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="trace_text exceeds 5 MB limit")
         txt = trace_text
         tname = "pasted_trace.txt"
     else:
@@ -1404,20 +1414,34 @@ def export_artifact_report(case_id: str, fmt: str = Query("pdf", pattern="^(pdf|
     data = get_store().get_artifact_case(case_id)
     if data is None:
         raise HTTPException(status_code=404, detail="Artifact case not found")
+    safe_case = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(case_id))[:32] or "case"
     safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in str(data.get("filename", "artifact")))[:48]
     if fmt == "md":
         md = generate_artifact_markdown(data)
         return Response(
             content=md.encode("utf-8"),
             media_type="text/markdown; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{case_id}_{safe_name}_report.md"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_case}_{safe_name}_report.md"',
+                "X-Content-Type-Options": "nosniff",
+            },
         )
     if fmt == "html":
         html_doc = generate_artifact_html(data)
-        return Response(content=html_doc.encode("utf-8"), media_type="text/html; charset=utf-8")
+        return Response(
+            content=html_doc.encode("utf-8"),
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:;",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
     pdf_bytes = generate_artifact_pdf(data)
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{case_id}_{safe_name}_report.pdf"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_case}_{safe_name}_report.pdf"',
+            "X-Content-Type-Options": "nosniff",
+        },
     )
