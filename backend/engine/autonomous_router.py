@@ -30,14 +30,14 @@ async def run_autonomous_enrichment(
     # 1. Decide whether recursive auto-unpack should run automatically
     should_unpack = False
     unpack_reason = ""
-    if eco == "android-apk":
+    if eco in ("android-apk", "java-jar"):
         # Only run generic binary unpacker if APK still has NO recovered C2 URLs/IPs
-        # (apk_analyzer already handles AES-256-CTR, CRLX/SVLT, PNG trailers, jadx/dexdump, StringFog)
+        # (apk_analyzer / jar_analyzer already handle inner DEX, .class pools, and encrypted .dat configs)
         if not record.embedded_urls and not record.embedded_ips and record.packed_suspect:
             should_unpack = True
-            unpack_reason = "apk_locked_asset"
+            unpack_reason = "apk_or_jar_locked_asset"
         else:
-            log.append("auto_unpack=handled_by_apk_analyzer")
+            log.append(f"auto_unpack=handled_by_{'apk' if eco == 'android-apk' else 'jar'}_analyzer")
     elif eco in ("pe", "dotnet", "elf", "go-binary", "macho", "archive", "unknown"):
         already_decrypted = any(
             ch.method != "slice_raw" and float(ch.entropy_after or 0.0) < 7.5

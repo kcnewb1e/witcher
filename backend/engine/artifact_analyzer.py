@@ -50,6 +50,7 @@ from backend.analyzers.ioc_classifier import (
 )
 from backend.analyzers.kill_switch_hunter import hunt_kill_switches
 from backend.analyzers.packer_detector import detect_packer_and_blind_spots
+from backend.analyzers.jar_analyzer import analyze_jar_bytes
 from backend.analyzers.java_class_analyzer import analyze_java_class_bytes
 from backend.analyzers.pe_analyzer import analyze_pe_bytes
 from backend.analyzers.vmp_emu_client import check_vmp_emu_availability, run_vmp_emulation
@@ -485,13 +486,18 @@ async def analyze_artifact_flow(
     pe_meta = analyze_pe_bytes(raw)
     elf_meta = analyze_elf_bytes(raw, filename) if pe_meta is None else None
     apk_meta = analyze_apk_bytes(raw, filename) if (pe_meta is None and elf_meta is None and raw[:4] == b"PK\x03\x04") else None
+    jar_meta = analyze_jar_bytes(raw, filename) if (pe_meta is None and elf_meta is None and apk_meta is None and raw[:4] == b"PK\x03\x04") else None
     go_meta = (elf_meta.get("go_info") if elf_meta else None) or extract_go_metadata(raw)
     file_kind, ecosystem, file_magic = _detect_magic_and_ecosystem(raw, filename, pe_meta, elf_meta, go_meta)
     if apk_meta:
         file_kind = apk_meta["file_kind"]
         ecosystem = apk_meta["ecosystem"]
         file_magic = apk_meta["file_magic"]
-    is_binary_fmt = bool(pe_meta or elf_meta or apk_meta or ecosystem in ("macho", "archive", "pdf"))
+    elif jar_meta:
+        file_kind = jar_meta["file_kind"]
+        ecosystem = "java-jar"
+        file_magic = "PK\\x03\\x04 JVM Archive (.jar)"
+    is_binary_fmt = bool(pe_meta or elf_meta or apk_meta or jar_meta or ecosystem in ("macho", "archive", "pdf"))
 
     ascii_strings = _extract_binary_strings(raw) if is_binary_fmt else []
     raw_script_slice = "" if is_binary_fmt else raw[:512 * 1024].decode("utf-8", errors="ignore")
@@ -633,6 +639,16 @@ async def analyze_artifact_flow(
         packed_flag = bool(apk_meta["blind_spots"] or apk_meta["packer_hints"])
         # Inject decompressed DEX URLs/strings ahead of raw compressed bytes
         ascii_strings = list(apk_meta.get("dex_strings") or []) + ascii_strings
+    elif jar_meta:
+        sections = jar_meta["sections"]
+        capabilities.extend(jar_meta["capabilities"])
+        decoded_layers.extend(jar_meta["decoded_layers"])
+        compiler_or_runtime = jar_meta["compiler_or_runtime"]
+        entry_label = jar_meta["entry_label"]
+        entry_offset = jar_meta["entry_offset"]
+        header_meta = dict(jar_meta["header_meta"])
+        packed_flag = False
+        ascii_strings = list(dict.fromkeys(jar_meta["urls"] + jar_meta["ips"] + jar_meta["top_strings"] + ascii_strings))
     elif not is_binary_fmt:
         script_res = analyze_script_text(raw_script_slice, ecosystem)
         decoded_layers = script_res["decoded_layers"]
