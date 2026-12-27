@@ -4,8 +4,8 @@
 
 <p align="center">
   <strong>Witcher Artifact Flow</strong><br />
-  Static malware analysis and unpacking workbench for Windows PE, .NET, ELF, Go, scripts, and archives.<br />
-  No sample execution. Local-first. Evidence-backed.
+  Static malware analysis and unpacking workbench for PE, .NET, ELF, Go, Android APK, JVM bytecode, scripts, and archives.<br />
+  Zero execution. Local-first. Evidence-backed. SOC-ready.
 </p>
 
 <p align="center">
@@ -14,10 +14,11 @@
   <img src="https://img.shields.io/badge/React-18-38bdf8?style=for-the-badge&logo=react&logoColor=white&labelColor=0b0f17" alt="React 18" />
   <img src="https://img.shields.io/badge/Docker-Ready-10b981?style=for-the-badge&logo=docker&logoColor=white&labelColor=0b0f17" alt="Docker Ready" />
   <img src="https://img.shields.io/badge/Tests-126_Passed-10b981?style=for-the-badge&labelColor=0b0f17" alt="Tests 126 Passed" />
+  <img src="https://img.shields.io/badge/Exports-YARA_|_Sigma_|_Suricata_|_STIX-f59e0b?style=for-the-badge&labelColor=0b0f17" alt="Exports YARA Sigma Suricata STIX" />
   <img src="https://img.shields.io/badge/Execution-Zero_Run-ef4444?style=for-the-badge&labelColor=0b0f17" alt="Zero Execution" />
 </p>
 
-Witcher analyzes untrusted files in a deterministic static pipeline and turns the results into a visual flow, decoded layers, indicators of compromise, YARA drafts, and an evidence report with chain of custody. Every finding links back to a byte offset, hash, or parsed structure so analysts can verify it.
+Witcher analyzes untrusted files in an autonomous static pipeline and turns them into an interactive DAG flow, decoded layers, categorized IOCs, detection rules, cross-case correlations, and executive PDF reports. Every finding links back to a byte offset, hash, or parsed structure so analysts can verify it directly.
 
 **How It Works**
 
@@ -25,16 +26,17 @@ Witcher analyzes untrusted files in a deterministic static pipeline and turns th
   <img src="docs/architecture-flow.png" alt="Witcher Artifact Flow Pipeline Diagram" />
 </p>
 
-**Highlights**
+**Key Capabilities**
 
-- Static artifact flow: magic-byte detection for PE, .NET, ELF, Go, Mach-O, scripts, archives, and unknown binaries.
-- Unpack engine: recursive extraction of embedded PE files, ZIP, zlib streams, RC4, XOR, base64, and non-manifest resources.
-- Packer and virtualizer detector: VMProtect, Themida, Enigma, Obsidium, ASPack, MPRESS, UPX, ConfuserEx, PyInstaller, and generic code-wiped packers, with honest blind-spot reporting.
-- VMProtect lab: optional air-gapped Wine amd64 and Unicorn sidecars for VM entry triage, memory polling, and companion capture kits.
-- Behavioral indicators: Authenticode verification, imports, P/Invoke, kill-switch and guard detection, URL and IP classification, defanged indicators.
-- Reports: HTML, Markdown, and WeasyPrint PDF with logo, risk pill, decoded layers, chain of custody, and IOC appendix.
-- AI copilot: optional provider with PII redaction, response cache, and deterministic heuristic fallback when no key is configured.
-- Audit trail: hash-chained audit log, persistent SQLite storage, and API token protection.
+- Autonomous one-shot pipeline: magic-byte classification for Windows PE, .NET, ELF, Go, Android APK/DEX, JVM `.class`, Mach-O, scripts, and archives.
+- Multi-stage static unpacking: automatic UPX decompression (PE and ELF up to 64 MB), embedded PE/ZIP/Base64-JAR carving, zlib/gzip/bzip2/lzma streams, XOR/RC4/Base64 decryption, and Dalvik byte-transform unpacking.
+- Android APK and JVM bytecode analysis: AES/CRLX/SVLT asset decryption, PNG trailer carving, StringFog decoding, optional `jadx`/`dexdump` fallback, and pure-Python JVM constant-pool extraction (zero `javap` required).
+- Packer, virtualizer, and template detection: VMProtect, Themida, Enigma, UPX, ConfuserEx, PyInstaller, Go `garble`, XMRig configs, ClickFix lures, TeamCity XStream RCE (`CVE-2026-63077`), and AWS EC2 recon.
+- VMProtect lab: optional air-gapped Wine amd64 and Unicorn sidecars (`--network none`) for VM entry triage and memory polling.
+- SOC detection exports: validated **YARA** drafts, **Suricata 6/7** rules, **Sigma 2.x** multi-document YAML (verified with `pySigma`), and **STIX 2.1** JSON bundles (verified with OASIS `stix2-validator`).
+- Campaign correlation and runtime trace compare: cross-case clustering by SHA-256, imphash, domain, IP, and capability; two-artifact diff API; Zeek TSV/JSONL, HAR, and Sysmon trace comparison.
+- Grounded AI and reporting: optional cloud or local AI with PII redaction, anti-hallucination guardrails, DFIR next-step suggestions, WeasyPrint A4 PDF/HTML/Markdown reports, and defanged indicators (`hxxps://`, `wxxss://`).
+- Storage and audit safety: SHA-256 content-addressed blob deduplication, hash-chained SQLite audit log, and fail-closed Bearer token auth on non-loopback binds.
 
 **Quick Start with Docker**
 
@@ -53,17 +55,9 @@ Stop everything:
 make down
 ```
 
-**Demo Target**
-
-Starts a pre-seeded vulnerable Linux SSH target for collector testing at `127.0.0.1:2222`, user `root`, password `witcher-demo`.
-
-```bash
-make demo
-```
-
 **Run Locally**
 
-Backend, Python 3.11:
+Backend (Python 3.11):
 
 ```bash
 python3.11 -m venv .venv
@@ -72,7 +66,7 @@ pip install -r backend/requirements.txt
 PYTHONPATH=. uvicorn backend.app:app --host 127.0.0.1 --port 8000
 ```
 
-Frontend, Node 18 or newer:
+Frontend (Node 18 or newer):
 
 ```bash
 npm --prefix frontend install
@@ -81,59 +75,75 @@ npm --prefix frontend run dev -- --host 127.0.0.1 --port 3000
 
 Open `http://127.0.0.1:3000`.
 
-Note: WeasyPrint needs Pango and Cairo system libraries. On macOS use `brew install pango cairo gdk-pixbuf`. The Docker image already includes them. If WeasyPrint is unavailable, PDF export falls back to ReportLab.
+Note: On macOS install `brew install pango cairo gdk-pixbuf` for WeasyPrint PDF styling (falls back to ReportLab if absent). Install `brew install upx` for automatic static UPX decompression. The Docker image already includes system libraries.
 
-**CLI Collector**
+**Tests and Build**
 
-Collect read-only evidence over SSH without dropping binaries or scripts on the target.
+```bash
+PYTHONPATH=. pytest backend/tests/
+npm --prefix frontend run build
+```
+
+**CLI Collector and Demo Target**
+
+Collect read-only evidence over SSH without dropping binaries or scripts on the target:
 
 ```bash
 python -m collector.witcher_collect --hosts 10.24.8.15,10.24.8.16 -u analyst -k ~/.ssh/id_ed25519 --since 24h -o witcher_bundle.json
 ```
 
-**Tests**
+Start the local demo SSH target (`127.0.0.1:2222`, user `root`, password `witcher-demo`):
 
 ```bash
-PYTHONPATH=. pytest backend/tests/
-PYTHONPATH=. python3 harness/run_eval.py
+make demo
 ```
 
 **Configuration**
 
-Copy `.env.example` to `.env` and edit as needed.
+Copy `.env.example` to `.env` and adjust as needed.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `WITCHER_PORT_API` | `8000` | API port |
 | `WITCHER_PORT_UI` | `3000` | UI port |
+| `WITCHER_BIND_ADDR` | `127.0.0.1` | Bind interface (non-loopback requires `WITCHER_API_TOKEN`) |
+| `WITCHER_API_TOKEN` | empty | Bearer token for API protection |
 | `WITCHER_AI_PROVIDER` | `heuristic` | `heuristic`, `gemini`, `openai`, or `ollama` |
+| `GEMINI_API_KEY` | empty | API key for Gemini provider |
+| `OPENAI_API_KEY` | empty | API key for OpenAI-compatible provider |
+| `OLLAMA_URL` | `http://ollama:11434` | Local Ollama endpoint |
+| `OLLAMA_MODEL` | `llama3.2` | Local Ollama model name |
 | `WITCHER_REDACT_PII` | `true` | Mask secrets and private data before external AI calls |
-| `WITCHER_API_TOKEN` | empty | Optional Bearer token for API access |
 | `WITCHER_CORS_ORIGINS` | localhost origins | Allowed UI origins |
+| `WITCHER_MAX_ARTIFACT_BYTES` | `52428800` | Max upload size (50 MB) |
+| `WITCHER_RE_SANDBOX_URL` | `http://re-sandbox:9090` | Optional isolated RE sidecar |
 
-AI keys and runtime data stay in `data/` and `.env`, both excluded from git.
+AI keys, databases, and uploaded artifacts stay in `data/` and `.env`, both excluded from git.
 
 **Project Layout**
 
 | Path | Contents |
 | --- | --- |
-| `backend/app.py` | FastAPI application and endpoints |
-| `backend/engine/` | Artifact analyzer, AI scorer, copilot, models |
-| `backend/analyzers/` | PE, .NET, ELF, packer, unpack, IOC, YARA, VMProtect triage |
-| `backend/artifact_report.py` | HTML and PDF report generation |
-| `frontend/` | React, TypeScript, Tailwind UI |
+| `backend/app.py` | FastAPI endpoints, auth, rate limits, exports |
+| `backend/storage.py` | SQLite WAL persistence, SHA-256 CAS blob storage, audit log |
+| `backend/engine/` | Artifact analyzer, autonomous router, correlator, AI scorer |
+| `backend/analyzers/` | PE, .NET, ELF, APK, JVM `.class`, UPX/unpack, detection exporters, Zeek/HAR |
+| `backend/artifact_report.py` | Luxury Obsidian and Crimson HTML/PDF report renderer |
+| `frontend/` | React, TypeScript, Tailwind CSS UI |
 | `collector/` | Zero-drop SSH collector |
 | `sidecars/` | Optional VMProtect Wine and Unicorn isolation workers |
-| `docs/` | Pipeline documentation |
-| `harness/` | Replay evaluation harness |
+| `docs/` | Architecture diagrams and playbooks |
 
-**Safety**
+**Security Notes**
 
 - Witcher never executes uploaded samples on the host.
-- The VMProtect lab runs sidecars with `--network none`, read-only root, dropped capabilities, and memory limits.
-- Uploaded samples, databases, logs, and AI keys are ignored by git.
-- Indicators are defanged in reports so they cannot be clicked by accident.
+- Optional VMProtect sidecars run with `--network none`, read-only root, dropped capabilities, and memory limits.
+- Optional host tools (`upx`, `jadx`, `dexdump`, `radare2`) run strictly as static analyzers with timeouts and bounded reads.
+- PDF rendering blocks external `http://`, `https://`, and `file://` fetches via a strict `url_fetcher`.
+- Non-loopback bindings fail closed (HTTP 503) unless `WITCHER_API_TOKEN` is configured.
+- Indicators are defanged by default (`hxxps://`, `wxxss://`) to prevent accidental clicks.
 
 **Documentation**
 
-See `docs/ARTIFACT_PIPELINE.md` for the full pipeline order and audit trail.
+- `docs/ARTIFACT_PIPELINE.md` for full pipeline order and audit trail
+- `docs/ANDROID_DROPPER_PLAYBOOK.md` for multi-stage Android dropper analysis
