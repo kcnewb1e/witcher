@@ -119,7 +119,8 @@ _DECRYPT_ROUTINE_SIGNATURES: Tuple[str, ...] = (
 _IP_LIT_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 _KEY_CAND_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,48}$")
 
-_URL_RE = re.compile(rb"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{6,140}")
+_URL_RE = re.compile(rb"(?:https?|wss?)://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{6,140}")
+_IP_SCAN_RE = re.compile(rb"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b")
 _PKG_RE = re.compile(rb"L([a-z][a-z0-9_]*(?:/[a-z][a-z0-9_]*){2,6})/")
 _BENIGN_URL_HOSTS = (
     "schemas.android.com",
@@ -129,7 +130,143 @@ _BENIGN_URL_HOSTS = (
     "play.google.com/store/apps/details?id=",
     "kotlinlang.org",
     "developer.android.com",
+    "firebase.google.com",
+    "firebaseremoteconfig.googleapis.com",
+    "app-measurement.com",
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "pagead2.googlesyndication.com",
+    "googleadservices.com",
+    "goo.gl/",
+    "goo.gle/",
+    "youtrack.jetbrains.com",
+    "plus.google.com",
+    "www.google.com",
+    "google.com/search",
 )
+
+
+def _try_auto_decrypt_asset(enc: bytes, key_candidates: List[str]) -> Optional[Tuple[bytes, str]]:
+    """Attempt generic AES-256 (SHA-256 derived key) decryption on an encrypted APK asset.
+
+    Uses only salts/keys dynamically extracted from the sample's own DEX string table.
+    """
+    if len(enc) < 32 or not key_candidates:
+        return None
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        import hashlib
+    except Exception:
+        return None
+
+    head = enc[:32]
+    for cand in key_candidates[:16]:
+        # Strip optional "classes.dex:" prefix
+        raw_salt = cand.split(":", 1)[1] if ":" in cand else cand
+        if not (16 <= len(raw_salt) <= 64):
+            continue
+        salt_b = raw_salt.encode("utf-8", errors="ignore")
+        key = hashlib.sha256(salt_b).digest()
+        iv = key[:16]
+        for mode_name, mode_obj in (
+            ("AES-256-CTR(iv=sha256[:16])", modes.CTR(iv)),
+            ("AES-256-CBC(iv=sha256[:16])", modes.CBC(iv)),
+            ("AES-256-ECB", modes.ECB()),
+        ):
+            try:
+                test = Cipher(algorithms.AES(key), mode_obj).decryptor().update(head)
+                if test[:4] in (b"PK\x03\x04", b"dex\n"):
+                    full = Cipher(algorithms.AES(key), mode_obj).decryptor().update(enc)
+                    return full, f"{mode_name} with SHA-256('{raw_salt[:12]}...')"
+            except Exception:
+                continue
+    return None
+
+
+def _summarize_decrypted_stage2(stage2_raw: bytes, method_desc: str, source_entry: str) -> Dict[str, Any]:
+    """Extract high-signal IOCs, config, native libs, and phishing lures from a decrypted stage-2 APK."""
+    out: Dict[str, Any] = {
+        "urls": [],
+        "ips": [],
+        "native_libs": [],
+        "config_json": "",
+        "phishing_assets": [],
+        "dex_count": 0,
+        "entry_count": 0,
+        "cert_subject": "",
+        "summary_text": "",
+    }
+    if stage2_raw[:4] != b"PK\x03\x04":
+        return out
+    try:
+        with zipfile.ZipFile(io.BytesIO(stage2_raw), "r") as z2:
+            infos = z2.infolist()[:_MAX_ZIP_ENTRIES]
+            out["entry_count"] = len(infos)
+            dex_infos = [i for i in infos if i.filename.endswith(".dex")]
+            out["dex_count"] = len(dex_infos)
+            out["native_libs"] = [i.filename for i in infos if i.filename.endswith(".so")][:15]
+            out["phishing_assets"] = [
+                i.filename for i in infos
+                if i.filename.startswith("assets/") and any(k in i.filename.lower() for k in ("card", "upi", "pay", "gpay", "paytm", "phonepe", "bank", "login", "kyc", "otp"))
+            ][:20]
+            if any(i.filename == "assets/config.json" for i in infos):
+                try:
+                    out["config_json"] = z2.read("assets/config.json").decode("utf-8", errors="replace")[:1500]
+                except Exception:
+                    pass
+            certs = [i.filename for i in infos if i.filename.upper().startswith("META-INF/") and i.filename.upper().endswith((".RSA", ".DSA", ".EC"))]
+            if certs:
+                try:
+                    ci = _parse_pkcs7_cert(z2.read(certs[0]), certs[0])
+                    out["cert_subject"] = str(ci.get("subject") or "")
+                except Exception:
+                    pass
+
+            seen_u = set()
+            seen_ip = set()
+            for di in dex_infos[:6]:
+                if di.file_size > 16 * 1024 * 1024:
+                    continue
+                try:
+                    d_raw = z2.read(di.filename)
+                except Exception:
+                    continue
+                for um in _URL_RE.findall(d_raw):
+                    u = um.decode("ascii", errors="ignore").rstrip(".,);\"'")
+                    if "%s" in u:
+                        continue
+                    if u not in seen_u and not any(b in u.lower() for b in _BENIGN_URL_HOSTS):
+                        seen_u.add(u)
+                        out["urls"].append(u)
+                for im in _IP_SCAN_RE.findall(d_raw):
+                    ip = im.decode("ascii", errors="ignore")
+                    if ip.startswith(("0.", "127.", "10.", "192.168.", "255.", "1.0.", "2.0.", "3.0.", "4.0.", "5.0.", "1.1.", "8.8.")):
+                        continue
+                    if ip not in seen_ip:
+                        seen_ip.add(ip)
+                        out["ips"].append(ip)
+    except Exception:
+        return out
+
+    lines = [
+        f"Source Asset: {source_entry} ({len(stage2_raw):,} B)",
+        f"Decrypt Method: {method_desc}",
+        f"Stage-2 APK: {out['entry_count']} entries, {out['dex_count']} DEX files",
+    ]
+    if out["cert_subject"]:
+        lines.append(f"Signing Cert: {out['cert_subject']}")
+    if out["native_libs"]:
+        lines.append("Native Libs: " + ", ".join(out["native_libs"]))
+    if out["urls"]:
+        lines.append("Stage-2 C2 / URLs:\n  - " + "\n  - ".join(out["urls"][:15]))
+    if out["ips"]:
+        lines.append("Stage-2 IPs:\n  - " + "\n  - ".join(out["ips"][:15]))
+    if out["phishing_assets"]:
+        lines.append("Phishing / Payment Assets: " + ", ".join(out["phishing_assets"][:12]))
+    if out["config_json"]:
+        lines.append("\nassets/config.json:\n" + out["config_json"][:900])
+    out["summary_text"] = "\n".join(lines)
+    return out
 
 
 def _bytes_entropy(buf: bytes) -> float:
@@ -496,6 +633,55 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
                             f"1-byte XOR 0x{kb:02x} ({k_name}) yields {x_head[:4].hex()} "
                             "(not valid ZIP/DEX; likely multi-byte AES/RC4 cipher)"
                         )
+                # Try generic AES-256 decryption using sample's own DEX key/salt candidates
+                decrypted_summary: Optional[Dict[str, Any]] = None
+                decrypted_method = ""
+                if dex_key_candidates and a_info.file_size <= 25 * 1024 * 1024:
+                    try:
+                        full_enc = zf.read(a_info.filename)
+                        dec_res = _try_auto_decrypt_asset(full_enc, dex_key_candidates)
+                        if dec_res:
+                            stage2_raw, decrypted_method = dec_res
+                            decrypted_summary = _summarize_decrypted_stage2(stage2_raw, decrypted_method, a_info.filename)
+                            for u in decrypted_summary["urls"]:
+                                if u not in seen_urls:
+                                    seen_urls.add(u)
+                                    urls_found.append(u)
+                                    dex_strings.append(u)
+                            for ip in decrypted_summary["ips"]:
+                                if ip not in dex_strings:
+                                    dex_strings.append(ip)
+                            for nlib in decrypted_summary["native_libs"]:
+                                if "socks5" in nlib.lower():
+                                    capabilities.append(
+                                        ArtifactCapability(
+                                            indicator=nlib,
+                                            capability="Embedded SOCKS5 proxy server inside decrypted stage-2 APK",
+                                            category="network",
+                                            mitre="T1090",
+                                        )
+                                    )
+                            if decrypted_summary["phishing_assets"]:
+                                capabilities.append(
+                                    ArtifactCapability(
+                                        indicator="stage2_phishing_assets",
+                                        capability=f"Stage-2 banking/UPI phishing assets ({len(decrypted_summary['phishing_assets'])} files)",
+                                        category="exfil",
+                                        mitre="T1660",
+                                    )
+                                )
+                            if decrypted_summary["urls"] or decrypted_summary["ips"]:
+                                capabilities.append(
+                                    ArtifactCapability(
+                                        indicator="stage2_c2_endpoints",
+                                        capability=f"Decrypted stage-2 C2 endpoints ({len(decrypted_summary['urls'])} URLs, {len(decrypted_summary['ips'])} IPs)",
+                                        category="network",
+                                        mitre="T1437",
+                                    )
+                                )
+                    except Exception:
+                        pass
+
                 blind_spots.append({
                     "entry": a_info.filename,
                     "size_bytes": a_info.file_size,
@@ -504,11 +690,18 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
                     "magic_hex": magic_hex,
                     "referenced_in_dex": a_info.filename in asset_refs_in_dex,
                     "xor_probe": xor_note,
+                    "decrypted": bool(decrypted_summary),
+                    "decrypt_method": decrypted_method,
+                    "stage2_summary": decrypted_summary,
                 })
                 capabilities.append(
                     ArtifactCapability(
                         indicator=a_info.filename,
-                        capability=f"Encrypted stage-2 payload asset ({pct:.1f}% of APK, entropy {ent:.3f})",
+                        capability=(
+                            f"Decrypted stage-2 APK asset ({pct:.1f}% of APK) via {decrypted_method}"
+                            if decrypted_summary
+                            else f"Encrypted stage-2 payload asset ({pct:.1f}% of APK, entropy {ent:.3f})"
+                        ),
                         category="dropper",
                         mitre="T1406",
                     )
@@ -554,29 +747,41 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
             )
         )
 
-    # 7. Encrypted stage-2 asset triage + safe isolated capture note
+    # 7. Encrypted stage-2 asset triage OR full static decryption summary
     if blind_spots:
-        lines = []
-        for bs in blind_spots:
+        decrypted_any = [bs for bs in blind_spots if bs.get("decrypted") and bs.get("stage2_summary")]
+        if decrypted_any:
+            for bs in decrypted_any:
+                decoded_layers.append(
+                    ArtifactDecodedLayer(
+                        layer="Decrypted Stage-2 APK (Static)",
+                        encoding=str(bs.get("decrypt_method") or "AES-256"),
+                        source_ref=bs["entry"],
+                        output=str(bs["stage2_summary"]["summary_text"]),
+                    )
+                )
+        else:
+            lines = []
+            for bs in blind_spots:
+                lines.append(
+                    f"Entry: {bs['entry']} ({bs['size_bytes']:,} B, {bs['pct_of_apk']}% of APK)\n"
+                    f"Entropy: {bs['entropy']} | Magic: {bs['magic_hex']}\n"
+                    f"Referenced in DEX: {bs['referenced_in_dex']}\n"
+                    f"Static XOR Probe: {bs['xor_probe']}"
+                )
             lines.append(
-                f"Entry: {bs['entry']} ({bs['size_bytes']:,} B, {bs['pct_of_apk']}% of APK)\n"
-                f"Entropy: {bs['entropy']} | Magic: {bs['magic_hex']}\n"
-                f"Referenced in DEX: {bs['referenced_in_dex']}\n"
-                f"Static XOR Probe: {bs['xor_probe']}"
+                "\nNext step (isolated Android sandbox only):\n"
+                "Hook javax.crypto.Cipher.doFinal or dalvik.system.InMemoryDexClassLoader "
+                "to dump decrypted stage-2 DEX/APK, then re-upload the dump into Witcher."
             )
-        lines.append(
-            "\nNext step (isolated Android sandbox only):\n"
-            "Hook javax.crypto.Cipher.doFinal or dalvik.system.InMemoryDexClassLoader "
-            "to dump decrypted stage-2 DEX/APK, then re-upload the dump into Witcher."
-        )
-        decoded_layers.append(
-            ArtifactDecodedLayer(
-                layer="Stage-2 Encrypted Asset Triage",
-                encoding="High-Entropy Blob (Static Blind Spot)",
-                source_ref=blind_spots[0]["entry"],
-                output="\n".join(lines),
+            decoded_layers.append(
+                ArtifactDecodedLayer(
+                    layer="Stage-2 Encrypted Asset Triage",
+                    encoding="High-Entropy Blob (Static Blind Spot)",
+                    source_ref=blind_spots[0]["entry"],
+                    output="\n".join(lines),
+                )
             )
-        )
 
     # 8. DEX string table forensic intel (salts/keys, Play Protect bypass, lure, anti-emulator, local VPN IPs)
     intel_lines: List[str] = []
