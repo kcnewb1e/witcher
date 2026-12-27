@@ -20,6 +20,7 @@ from backend.analyzers.apk_deobf import (
     decode_hex_xor_constants,
     decode_stringfog_calls,
 )
+from backend.analyzers.dalvik_unpacker import run_dalvik_asset_unpack
 from backend.engine.artifact_models import (
     ArtifactCapability,
     ArtifactDecodedLayer,
@@ -308,24 +309,34 @@ def _extract_dexdump_fallback_intel(zf: zipfile.ZipFile, dex_entries: List[zipfi
 
             short_strings: List[str] = []
             ops: List[str] = []
+            priority_ops: List[str] = []
             in_m = ""
             for ln in out.splitlines():
                 mm = re.search(r"name\s+:\s+'([^']+)'", ln)
                 if mm and not re.match(r"^[A-Za-z0-9]{20,}$", mm.group(1)):
                     in_m = mm.group(1)
+                is_prio = in_m in ("attachBaseContext", "onCreate") or "AssetManager;.open" in ln
                 if "const-string" in ln:
                     sm = re.search(r'const-string [^,]+, "([^"]{1,90})"', ln)
                     if sm:
                         val = sm.group(1)
                         if not re.match(r"^[A-Za-z0-9]{28,}$", val) and val not in short_strings:
-                            short_strings.append(f"[{in_m}] {val}" if in_m else val)
-                elif any(k in ln for k in ("xor-int/lit", "add-int/lit", "GZIPInputStream", "Inflater", "InMemoryDexClassLoader", "DexClassLoader", "AssetManager;.open", "Cipher;.getInstance", "SecretKeySpec")):
+                            entry = f"[{in_m}] {val}" if in_m else val
+                            if is_prio:
+                                short_strings.insert(0, entry)
+                            else:
+                                short_strings.append(entry)
+                elif any(k in ln for k in ("xor-int/lit", "add-int/lit", "rsub-int", "GZIPInputStream", "Inflater", "InMemoryDexClassLoader", "DexClassLoader", "AssetManager;.open", "skipBytes", "readInt", "Cipher;.getInstance", "SecretKeySpec")):
                     if "|" in ln:
                         op = ln.strip().split("|", 1)[1].strip()
-                        if len(ops) < 28:
-                            ops.append(f"[{in_m}] {op}" if in_m else op)
+                        entry = f"[{in_m}] {op}" if in_m else op
+                        if is_prio and len(priority_ops) < 20:
+                            priority_ops.append(entry)
+                        elif len(ops) < 28:
+                            ops.append(entry)
 
-            if not ops and not short_strings:
+            merged_ops = priority_ops + [o for o in ops if o not in priority_ops]
+            if not merged_ops and not short_strings:
                 return None
             return {
                 "java_count": 0,
@@ -334,8 +345,8 @@ def _extract_dexdump_fallback_intel(zf: zipfile.ZipFile, dex_entries: List[zipfi
                 "best_file": small_dex[0].filename,
                 "excerpt": (
                     "Key strings:\n" + "\n".join(f"  {s}" for s in short_strings[:16])
-                    + "\n\nDecrypt/loader bytecode ops:\n" + "\n".join(f"  {o}" for o in ops[:20])
-                )[:1600],
+                    + "\n\nDecrypt/loader bytecode ops:\n" + "\n".join(f"  {o}" for o in merged_ops[:22])
+                )[:2000],
                 "hex_decoded": [],
                 "stringfog": {"matched_calls": 0, "unique_strings": 0, "urls": [], "ips": [], "high_value": []},
             }
@@ -1039,6 +1050,58 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
                 )
             )
 
+        # 4c. Generic Dalvik byte-transform interpreter (runs dexdump-parsed xor/add/gzip recipes automatically)
+        dalvik_unpacked = run_dalvik_asset_unpack(zf, dex_entries)
+        for du in dalvik_unpacked:
+            for u in du.get("urls") or []:
+                if u not in seen_urls:
+                    seen_urls.add(u)
+                    urls_found.append(u)
+                    dex_strings.append(u)
+            for ip in du.get("ips") or []:
+                if ip not in dex_strings:
+                    dex_strings.append(ip)
+            for b in du.get("bots") or []:
+                if b not in dex_strings:
+                    dex_strings.append(b)
+            # Mark matching blind_spot as decrypted
+            for bs in blind_spots:
+                if bs.get("entry") == du["asset"]:
+                    bs["decrypted"] = True
+                    bs["decrypt_method"] = f"Dalvik interpreter: {du['decrypt_desc']}"
+            capabilities.append(
+                ArtifactCapability(
+                    indicator=du["asset"],
+                    capability=(
+                        f"Auto-decrypted Stage-2 payload via Dalvik bytecode interpreter "
+                        f"({du['decrypt_desc']}, {du['decrypted_size']:,} B, "
+                        f"{len(du.get('urls') or [])} URLs, {len(du.get('ips') or [])} IPs)"
+                    ),
+                    category="dropper",
+                    mitre="T1406",
+                )
+            )
+            d_lines = [
+                f"Asset: {du['asset']} ({du['raw_size']:,} B -> {du['decrypted_size']:,} B)",
+                f"Loader Method: {du['method']}",
+                f"Transform Chain: {du['decrypt_desc']}",
+                f"Output Magic: {du['magic_hex']} ({'DEX' if du['is_dex'] else ('ZIP/APK' if du['is_zip'] else 'BIN')})",
+            ]
+            if du.get("urls"):
+                d_lines.append("Recovered C2 / URLs:\n  - " + "\n  - ".join(du["urls"][:15]))
+            if du.get("ips"):
+                d_lines.append("Recovered IPs:\n  - " + "\n  - ".join(du["ips"][:15]))
+            if du.get("bots"):
+                d_lines.append("Recovered Bots/Hooks:\n  - " + "\n  - ".join(du["bots"][:10]))
+            decoded_layers.append(
+                ArtifactDecodedLayer(
+                    layer="Decrypted Stage-2 DEX (Dalvik Interpreter)",
+                    encoding=du["decrypt_desc"],
+                    source_ref=du["asset"],
+                    output="\n".join(d_lines),
+                )
+            )
+
         # 5. Anti-unzip fake encryption / decoy entry detection
     if enc_flag_entries or spoofed_path_entries:
         capabilities.append(
@@ -1119,8 +1182,11 @@ def analyze_apk_bytes(raw: bytes, filename: str = "") -> Optional[Dict[str, Any]
     intel_lines: List[str] = []
     if dex_decrypt_routines:
         intel_lines.append("Decrypt routines: " + ", ".join(dex_decrypt_routines))
-    if dex_key_candidates:
+    # Suppress anti-jadx random field-name spam (>12 mixed-case 24-48 char tokens in one APK)
+    if dex_key_candidates and len(dex_key_candidates) <= 12:
         intel_lines.append("Key / salt candidates:\n  - " + "\n  - ".join(dex_key_candidates[:10]))
+    elif len(dex_key_candidates) > 12:
+        intel_lines.append(f"Suppressed {len(dex_key_candidates)} random identifier field names (anti-jadx junk spam)")
     if dex_bypass_hits:
         intel_lines.append("Play Protect / Installer bypass:\n  - " + "\n  - ".join(dex_bypass_hits))
         capabilities.append(

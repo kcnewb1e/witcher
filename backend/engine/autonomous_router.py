@@ -54,7 +54,14 @@ async def run_autonomous_enrichment(
                 reunpack_artifact_case(record, raw, recipe=None, use_ai_strategist=True, store=store),
                 timeout=_MAX_ROUTER_TIMEOUT_S,
             )
-            log.append(f"auto_unpack=ran({unpack_reason}, children={len(record.unpacked_children)})")
+            decrypted_children = [
+                ch for ch in (record.unpacked_children or [])
+                if ch.method != "slice_raw" and float(ch.entropy_after or 0.0) < 7.5
+            ]
+            if record.unpacked_children and not decrypted_children:
+                log.append(f"auto_unpack=raw_only_still_encrypted(children={len(record.unpacked_children)})")
+            else:
+                log.append(f"auto_unpack=ran({unpack_reason}, decrypted={len(decrypted_children)}, total={len(record.unpacked_children)})")
         except asyncio.TimeoutError:
             log.append(f"auto_unpack=timeout({_MAX_ROUTER_TIMEOUT_S:.0f}s)")
         except Exception as exc:
