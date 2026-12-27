@@ -10,6 +10,12 @@
 
 Witcher analyzes untrusted files in a deterministic static pipeline and turns the results into a visual flow, decoded layers, indicators of compromise, YARA drafts, and an evidence report with chain of custody. Every finding links back to a byte offset, hash, or parsed structure so analysts can verify it.
 
+**How It Works**
+
+<p align="center">
+  <img src="docs/architecture-flow.png" alt="Witcher Artifact Flow Pipeline Diagram" />
+</p>
+
 **Highlights**
 
 - Static artifact flow: magic-byte detection for PE, .NET, ELF, Go, Mach-O, scripts, archives, and unknown binaries.
