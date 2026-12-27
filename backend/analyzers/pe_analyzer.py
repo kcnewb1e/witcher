@@ -547,8 +547,35 @@ def analyze_pe_bytes(raw: bytes) -> Optional[Dict[str, Any]]:
                     imp.capability = f"{imp.symbol} (standard MinGW/CRT loader import)"
                     imp.mitre = ""
 
-        overlay_off = pe.get_overlay_data_start_offset()
-        overlay_size = max(0, len(raw) - overlay_off) if overlay_off else 0
+        expected_eof = max(
+            (int(s.PointerToRawData) + int(s.SizeOfRawData) for s in pe.sections if int(s.SizeOfRawData) > 0),
+            default=0,
+        )
+        is_truncated = bool(expected_eof > len(raw) and (expected_eof - len(raw)) >= 1024)
+        missing_bytes = max(0, expected_eof - len(raw)) if is_truncated else 0
+        missing_pct = round((missing_bytes / expected_eof) * 100.0, 1) if is_truncated and expected_eof > 0 else 0.0
+        truncated_sections = [
+            s.Name.rstrip(b"\x00").decode("ascii", errors="ignore") or "(unnamed)"
+            for s in pe.sections
+            if int(s.SizeOfRawData) > 0 and (int(s.PointerToRawData) >= len(raw) or int(s.PointerToRawData) + int(s.SizeOfRawData) > len(raw))
+        ] if is_truncated else []
+        if is_truncated:
+            capabilities.append(
+                ArtifactCapability(
+                    indicator="truncated_pe",
+                    capability=(
+                        f"Truncated / incomplete PE ({len(raw):,} of {expected_eof:,} B, "
+                        f"{missing_pct}% missing; cut sections: {', '.join(truncated_sections[:6])})"
+                    ),
+                    category="evasion",
+                    mitre="T1027",
+                )
+            )
+            overlay_off = 0
+            overlay_size = 0
+        else:
+            overlay_off = pe.get_overlay_data_start_offset()
+            overlay_size = max(0, len(raw) - overlay_off) if overlay_off else 0
         sec_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY[4]
         has_sig = bool(sec_dir.VirtualAddress and sec_dir.Size)
         signature_info: Dict[str, Any] = {
@@ -582,6 +609,11 @@ def analyze_pe_bytes(raw: bytes) -> Optional[Dict[str, Any]]:
             "signature_info": signature_info,
             "overlay_offset": overlay_off or 0,
             "overlay_size": overlay_size,
+            "is_truncated": is_truncated,
+            "expected_size_bytes": expected_eof,
+            "missing_bytes": missing_bytes,
+            "missing_pct": missing_pct,
+            "truncated_sections": truncated_sections,
             "packer_hints": sorted(set(packer_hints)),
             "resources": resources,
             "sections": sections,

@@ -68,16 +68,17 @@ async def run_autonomous_enrichment(
             log.append(f"auto_unpack=error({type(exc).__name__})")
 
     # 2. Decide whether Deep RE (radare2/Ghidra) should run automatically
+    is_trunc_pe = bool((record.header_meta or {}).get("is_truncated"))
     should_deep_re = (
         eco in ("pe", "elf", "go-binary", "macho")
         and len(raw) <= _AUTO_DEEP_RE_MAX_BYTES
         and not record.known_good_lib
-        and bool(record.packed_suspect or (record.network_blind_spot or {}).get("active") or record.risk_score >= 45)
+        and bool(is_trunc_pe or record.packed_suspect or (record.network_blind_spot or {}).get("active") or record.risk_score >= 45)
     )
     if should_deep_re:
         try:
             record = await asyncio.wait_for(
-                run_deep_re_on_case(record, raw, use_ghidra=True),
+                run_deep_re_on_case(record, raw, use_ghidra=False),
                 timeout=_MAX_ROUTER_TIMEOUT_S,
             )
             log.append(f"auto_deep_re=ran(funcs={len(record.functions)})")

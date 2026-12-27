@@ -479,6 +479,11 @@ async def analyze_artifact_flow(
             "signed_table_present": pe_meta["signed_table_present"],
             "overlay_offset": overlay_off,
             "overlay_size": overlay_size,
+            "is_truncated": bool(pe_meta.get("is_truncated")),
+            "expected_size_bytes": int(pe_meta.get("expected_size_bytes") or 0),
+            "missing_bytes": int(pe_meta.get("missing_bytes") or 0),
+            "missing_pct": float(pe_meta.get("missing_pct") or 0.0),
+            "truncated_sections": list(pe_meta.get("truncated_sections") or []),
             "packer_hints": pe_meta["packer_hints"],
             "dotnet": (
                 {
@@ -789,6 +794,34 @@ async def analyze_artifact_flow(
         obf_string_report,
         packer_report=packer_report,
     )
+    if pe_meta and pe_meta.get("is_truncated"):
+        ts_list = list(pe_meta.get("truncated_sections") or [])
+        decoded_layers.append(
+            ArtifactDecodedLayer(
+                layer="Truncated / Incomplete PE Header",
+                encoding="PE Section Table Bounds Check",
+                source_ref="PE headers",
+                output=(
+                    f"Actual File Size: {len(raw):,} B ({hex(len(raw))})\n"
+                    f"Expected Size (from section table): {int(pe_meta.get('expected_size_bytes') or 0):,} B\n"
+                    f"Missing Data: {int(pe_meta.get('missing_bytes') or 0):,} B ({pe_meta.get('missing_pct')}%)\n"
+                    f"Truncated / Missing Sections: {', '.join(ts_list) or '-'}\n\n"
+                    "Impact: Import Table (.rdata), strings, resources, and certificates past EOF cannot be recovered from this partial dump. "
+                    "Only intact .text code below EOF is available for r2/Ghidra disassembly."
+                ),
+            )
+        )
+        if not embedded_urls and not embedded_ips:
+            network_blind_spot = {
+                "active": True,
+                "blind_spot_type": "truncated_pe",
+                "protector": f"Truncated PE ({pe_meta.get('missing_pct')}% missing)",
+                "network_api_count": 0,
+                "reason": (
+                    f"{pe_meta.get('missing_pct')}% of the PE file is missing past EOF "
+                    f"(missing sections: {', '.join(ts_list[:6])}). Import Table and .rdata strings cannot be parsed."
+                ),
+            }
     if apk_meta and not embedded_urls and not embedded_ips:
         locked_bs = [bs for bs in (apk_meta.get("blind_spots") or []) if not bs.get("decrypted")]
         if locked_bs:
@@ -909,6 +942,14 @@ async def analyze_artifact_flow(
                 source_ref="headers",
             )
         )
+    if pe_meta and pe_meta.get("is_truncated"):
+        d = 38
+        risk_score += d
+        risk_breakdown.append({
+            "signal": f"Truncated PE missing {pe_meta.get('missing_pct')}% (IAT/.rdata unreadable)",
+            "delta": d,
+            "category": "integrity",
+        })
     if apk_meta:
         apk_info = (apk_meta.get("header_meta") or {}).get("apk") or {}
         if apk_meta.get("blind_spots"):
