@@ -106,6 +106,11 @@ def _detect_magic_and_ecosystem(
         prefix = "Golang " if go_meta else ""
         tag = "Shared Object (.so)" if elf_meta.get("is_shared") else elf_meta["type"]
         return f"{prefix}{elf_meta['class']} {tag}", ("go-binary" if go_meta else "elf"), f"ELF {elf_meta['class']} {elf_meta['arch']}"
+    if raw[:4] == b"\xca\xfe\xba\xbe" and len(raw) >= 8:
+        minor = int.from_bytes(raw[4:6], "big")
+        major = int.from_bytes(raw[6:8], "big")
+        if minor == 0 and 45 <= major <= 72:
+            return "Java Class Bytecode (.class)", "java-class", f"JVM bytecode class v{major}.{minor}"
     if raw[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
         return "Mach-O Binary", "macho", "Mach-O executable/dylib"
     if raw[:4] == b"PK\x03\x04":
@@ -312,7 +317,7 @@ def _merge_child_flow_into_parent(
                     "is_cluster_root": True,
                     "cluster_id": gate_id,
                     "cluster_label": cluster_label,
-                    "collapsed_default": True,
+                    "collapsed_default": is_lib,
                 },
             )
         )
@@ -343,7 +348,7 @@ def _merge_child_flow_into_parent(
         merged_meta = dict(cn.metadata or {})
         merged_meta["cluster_parent"] = gate_id
         merged_meta["cluster_label"] = cluster_label
-        merged_meta["collapsed_default"] = True
+        merged_meta["collapsed_default"] = is_lib
         cloned = cn.model_copy(
             update={
                 "id": new_id,
@@ -392,6 +397,8 @@ def _merge_child_flow_into_parent(
         parent.embedded_urls = list(dict.fromkeys(parent.embedded_urls + child.embedded_urls))[:25]
         parent.embedded_ips = list(dict.fromkeys(parent.embedded_ips + child.embedded_ips))[:25]
         parent.suspicious_paths = list(dict.fromkeys(parent.suspicious_paths + child.suspicious_paths))[:20]
+        if child.top_strings:
+            parent.top_strings = list(dict.fromkeys(parent.top_strings + child.top_strings))[:120]
         # Recompute domain_groups and ioc_details so unpacked child IOCs render categorized in UI
         re_urls = [classify_url(u) for u in parent.embedded_urls]
         re_ips = [classify_ip_ioc(ip) for ip in parent.embedded_ips]
