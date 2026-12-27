@@ -11,8 +11,13 @@ interface Props {
 export function ArtifactVerdictStrip({ record, onRecordUpdated }: Props) {
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [unpackBusy, setUnpackBusy] = useState(false);
   const [deepReBusy, setDeepReBusy] = useState(false);
+  const autoLog: string[] = Array.isArray(record.header_meta?.auto_pipeline_log)
+    ? (record.header_meta.auto_pipeline_log as string[])
+    : [];
+  const autoDone = Boolean(record.header_meta?.auto_pipeline_completed);
 
   async function triggerDeepRe() {
     setDeepReBusy(true);
@@ -154,6 +159,15 @@ export function ArtifactVerdictStrip({ record, onRecordUpdated }: Props) {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {autoDone && (
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-700/70 font-mono-tech text-[10px] text-emerald-300"
+              title={autoLog.join(" -> ")}
+            >
+              <Check className="w-3 h-3" />
+              Auto-Pipeline Done
+            </span>
+          )}
           {record.unpacked_children.length > 0 && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-700 font-mono-tech text-[10px] text-emerald-300">
               <Package className="w-3 h-3" />
@@ -161,25 +175,42 @@ export function ArtifactVerdictStrip({ record, onRecordUpdated }: Props) {
             </span>
           )}
           {record.has_raw_blob && (
-            <button
-              disabled={deepReBusy}
-              onClick={triggerDeepRe}
-              title="Run local radare2 + Ghidra 12.1 headless decompilation"
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-purple-700 hover:bg-purple-600 disabled:opacity-50 font-mono-tech text-[10px] text-white font-semibold"
-            >
-              {deepReBusy ? <CircleNotch className="w-3 h-3 animate-spin" /> : <Package className="w-3 h-3" />}
-              <span>{deepReBusy ? "Ghidra/r2..." : "Deep RE"}</span>
-            </button>
-          )}
-          {record.has_raw_blob && (record.packed_suspect || record.unpacked_children.length === 0) && (
-            <button
-              disabled={unpackBusy}
-              onClick={triggerAutoUnpack}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-600 disabled:opacity-50 font-mono-tech text-[10px] text-white font-semibold"
-            >
-              {unpackBusy ? <CircleNotch className="w-3 h-3 animate-spin" /> : <Package className="w-3 h-3" />}
-              <span>{unpackBusy ? "Unpacking..." : "Unpack + AI"}</span>
-            </button>
+            <div className="relative">
+              <button
+                onClick={() => setToolsOpen((v) => !v)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#151C2B] border border-white/[0.1] hover:border-sky-600 font-mono-tech text-[10px] text-slate-300 hover:text-white"
+              >
+                <Package className="w-3 h-3" />
+                <span>Tools</span>
+                <CaretDown className="w-2.5 h-2.5" />
+              </button>
+              {toolsOpen && (
+                <div className="absolute right-0 mt-1 w-40 rounded-md bg-[#0F1623] border border-white/[0.12] shadow-xl z-30 py-1">
+                  <button
+                    disabled={unpackBusy}
+                    onClick={() => {
+                      setToolsOpen(false);
+                      triggerAutoUnpack();
+                    }}
+                    className="w-full text-left px-3 py-1.5 text-[10.5px] font-mono-tech text-sky-300 hover:bg-white/[0.06] disabled:opacity-50 flex items-center gap-1.5"
+                  >
+                    {unpackBusy ? <CircleNotch className="w-3 h-3 animate-spin" /> : <Package className="w-3 h-3" />}
+                    <span>{unpackBusy ? "Unpacking..." : "Re-run Unpack + AI"}</span>
+                  </button>
+                  <button
+                    disabled={deepReBusy}
+                    onClick={() => {
+                      setToolsOpen(false);
+                      triggerDeepRe();
+                    }}
+                    className="w-full text-left px-3 py-1.5 text-[10.5px] font-mono-tech text-purple-300 hover:bg-white/[0.06] disabled:opacity-50 flex items-center gap-1.5"
+                  >
+                    {deepReBusy ? <CircleNotch className="w-3 h-3 animate-spin" /> : <Package className="w-3 h-3" />}
+                    <span>{deepReBusy ? "Ghidra/r2..." : "Re-run Deep RE"}</span>
+                  </button>
+                </div>
+              )}
+            </div>
           )}
           <button
             onClick={() => setExpanded((v) => !v)}

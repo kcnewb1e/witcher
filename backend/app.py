@@ -1068,6 +1068,13 @@ async def analyze_standalone_artifact(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     store.save_artifact_blob(record.case_id, raw)
+    # Autonomous zero-click enrichment: auto-dispatches unpack & deep RE by ecosystem
+    try:
+        from backend.engine.autonomous_router import run_autonomous_enrichment
+
+        record = await run_autonomous_enrichment(record, raw, store=store)
+    except Exception:
+        pass
     store.save_artifact_case(record)
     try:
         store.cleanup_orphan_artifact_blobs()
