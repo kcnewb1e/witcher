@@ -350,7 +350,7 @@ export function ArtifactNodePanel({ caseId, node, record, onRecordUpdated, onClo
             )}
           </div>
           <p className="text-[12.5px] text-slate-200 leading-relaxed">
-            {readableMeta?.purpose || node.ai_rationale || "Node teridentifikasi dari analisis statis artefak."}
+            {readableMeta?.purpose || node.ai_rationale || "Node identified from static artifact analysis."}
           </p>
 
           {flowSteps.length > 0 && (

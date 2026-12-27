@@ -125,7 +125,7 @@ def hunt_kill_switches(
                     "mitre": "T1480",
                     "summary": (
                         f"Potensi HTTP/DNS kill-switch domain berentropi tinggi ({dom})"
-                        + (" disertai API cek koneksi (InternetOpenUrl/getaddrinfo)." if has_net_check_api else " (verifikasi cabang if pada kode pemanggil).")
+                        + (" paired with connectivity check APIs (InternetOpenUrl/getaddrinfo)." if has_net_check_api else " (verify calling branch logic).")
                     ),
                 })
 
@@ -140,7 +140,7 @@ def hunt_kill_switches(
                 "indicator": mtx,
                 "confidence": "high" if has_mutex_api else "medium",
                 "mitre": "T1480.002",
-                "summary": f"Mutex guard '{mtx}' dapat bertindak sebagai kill-switch lokal (mencegah eksekusi ulang jika mutex sudah ada).",
+                "summary": f"Mutex guard '{mtx}' may act as a local kill-switch (prevents re-execution if the mutex already exists).",
             })
 
     # 3. Geo / Locale / Keyboard Geofence Kill-Switch
@@ -151,7 +151,7 @@ def hunt_kill_switches(
             "indicator": ", ".join(matched_geo[:4]),
             "confidence": "medium",
             "mitre": "T1614",
-            "summary": f"Pemeriksaan locale/keyboard ({', '.join(matched_geo[:3])}) berpotensi dipakai sebagai geofence kill-switch.",
+            "summary": f"Locale/keyboard check ({', '.join(matched_geo[:3])}) may be used as a geofence kill-switch.",
         })
 
     # 4. Time-Bomb / Date Guard
@@ -162,7 +162,7 @@ def hunt_kill_switches(
             "indicator": ", ".join(matched_time[:3]),
             "confidence": "low",
             "mitre": "T1497.003",
-            "summary": f"Pengambilan waktu sistem ({', '.join(matched_time[:3])}); periksa apakah ada perbandingan tanggal cutoff / delay.",
+            "summary": f"System time lookup ({', '.join(matched_time[:3])}); inspect for cutoff date or sleep-delay checks.",
         })
 
     # 5. Anti-Analysis / Sandbox / Debugger Guard
@@ -175,7 +175,7 @@ def hunt_kill_switches(
             "indicator": ind,
             "confidence": "high" if (matched_dbg and matched_tools) else "medium",
             "mitre": "T1497.001",
-            "summary": f"Terdeteksi guard anti-debug/anti-sandbox ({ind}) yang dapat memicu terminasi diri saat dianalisis.",
+            "summary": f"Detected anti-debug/anti-sandbox guard ({ind}) that may terminate execution under analysis.",
         })
 
     return {

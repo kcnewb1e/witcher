@@ -73,7 +73,7 @@ def _detect_masquerade_hint(filename: str, signature_info: Optional[Dict[str, An
                 "mitre": "T1036.005",
                 "reason": (
                     f"Nama file '{base}' menyerupai software resmi ({expected_vendor}), "
-                    "tetapi tidak memiliki Authenticode signature."
+                    "but lacks an Authenticode signature."
                 ),
             }
     return None
@@ -165,17 +165,17 @@ def detect_packer_and_blind_spots(
             f"Binary diproteksi {protector}: section {wiped_txt} bernilai 0 byte di disk "
             f"dan {dominant_ratio * 100:.1f}% isi file terenkripsi/tervirtualisasi di {dominant_section or 'payload'} "
             f"(entropy {dominant_entropy:.3f}). Analisis statis (string, YARA string, Ghidra/r2, kill-switch) "
-            "tidak dapat membaca C2/IP/domain asli sebelum di-unpack saat runtime."
+            "cannot read the real C2/IP/domain before runtime unpacking."
         )
         recommended_workflow = [
             "Jalankan sampel HANYA di Windows VM/sandbox terisolasi (tanpa akses LAN/internet produksi).",
-            "Ambil memory dump setelah stub selesai decrypt (x64dbg + Scylla / pe-sieve / Process Hacker), lalu upload dump PE tersebut ke Witcher untuk analisis penuh.",
+            "Capture a memory dump after the stub finishes decrypting (x64dbg + Scylla / pe-sieve / Process Hacker), then upload the dumped PE to Witcher for full analysis.",
             "Rekam aktivitas runtime (Procmon CSV / Sysmon EVTX / PCAP / FakeNet-NG), lalu unggah ke bagian Dynamic Trace Comparison di tab IOC.",
             "Periksa apakah tersedia signature resmi atau reputasi hash eksternal (VirusTotal / triage sandbox) bila sampel menyerupai software vendor.",
         ]
     elif detected and kind in ("bundle", "installer"):
         static_limit_reason = (
-            f"Artefak terdeteksi sebagai {protector} ({kind}). Payload internal mungkin terkompresi di overlay/resource."
+            f"Artifact detected as {protector} ({kind}). Internal payload may be compressed inside overlays or resources."
         )
         recommended_workflow = [
             "Gunakan tombol 'Unpack + AI' atau ekstrak isi installer/bundle secara statis (7z / pyinstxtractor / innoextract).",

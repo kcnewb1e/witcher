@@ -266,7 +266,7 @@ def detect_network_blind_spot(
     if net_apis and not has_plaintext_ioc:
         reason = (
             f"Terdeteksi {len(net_apis)} API jaringan tanpa URL/IP plaintext."
-            + (f" Terdapat {encoded_cnt} string ter-encode di binary yang belum terpecahkan." if encoded_cnt > 0 else " Host/URL kemungkinan dibentuk lewat stack strings, decryptor runtime, atau konfigurasi eksternal.")
+            + (f" Found {encoded_cnt} unresolved encoded strings in the binary." if encoded_cnt > 0 else " Hosts/URLs may be built via stack strings, runtime decryptors, or external config.")
         )
         return {
             "active": True,
@@ -278,7 +278,7 @@ def detect_network_blind_spot(
             "encoded_strings_count": encoded_cnt,
             "decoded_strings_count": decoded_cnt,
             "reason": reason,
-            "recommendation": "Jalankan Deep RE untuk Import-XREF sink jaringan, gunakan FLOSS/emulasi decoder, atau upload trace dinamis (Procmon/PCAP).",
+            "recommendation": "Run Deep RE for Import-XREF network sinks, use FLOSS/decoder emulation, or upload dynamic traces (Procmon/PCAP/Zeek/HAR).",
         }
     return {
         "active": False,

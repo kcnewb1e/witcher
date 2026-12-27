@@ -31,7 +31,7 @@ export function ArtifactDropzone({ onAnalyzed, compact = false, onCancel }: Prop
   async function submitAnalysis(fileToSend?: File) {
     const f = fileToSend ?? selectedFile;
     if (tab === "file" && !f) {
-      setError("Pilih atau tarik 1 file terlebih dahulu.");
+      setError("Select or drop a file first.");
       return;
     }
     if (tab === "paste" && !snippet.trim()) {
@@ -95,7 +95,7 @@ export function ArtifactDropzone({ onAnalyzed, compact = false, onCancel }: Prop
             <span>Analyze Any File Artifact</span>
           </h2>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            100% statis (zero-execution) untuk <code className="text-sky-300">.ps1</code>, <code className="text-sky-300">.js</code>, <code className="text-sky-300">.py</code>, <code className="text-sky-300">.php</code>, <code className="text-sky-300">.sh</code>, <code className="text-sky-300">.exe/.dll</code>, <code className="text-sky-300">.so/.elf/.bin</code>, Go &amp; blob tak dikenal.
+            100% static (zero-execution) for <code className="text-sky-300">.ps1</code>, <code className="text-sky-300">.js</code>, <code className="text-sky-300">.py</code>, <code className="text-sky-300">.php</code>, <code className="text-sky-300">.sh</code>, <code className="text-sky-300">.exe/.dll</code>, <code className="text-sky-300">.so/.elf/.bin</code>, Go &amp; unknown blobs.
           </p>
         </div>
         {onCancel && (
@@ -162,7 +162,7 @@ export function ArtifactDropzone({ onAnalyzed, compact = false, onCancel }: Prop
                 <FileArrowUp weight="duotone" className="w-9 h-9 text-sky-400 mx-auto" />
                 <div className="text-sm font-medium text-slate-200">Drag &amp; drop a file here, or click to browse</div>
                 <div className="text-[11px] font-mono-tech text-slate-500">
-                  Max 50 MB | Deteksi magic bytes otomatis (tidak bergantung ekstensi)
+                  Max 50 MB | Automatic magic-byte detection (extension-independent)
                 </div>
               </div>
             )}
@@ -182,7 +182,7 @@ export function ArtifactDropzone({ onAnalyzed, compact = false, onCancel }: Prop
               value={snippet}
               onChange={(e) => setSnippet(e.target.value)}
               rows={7}
-              placeholder="Paste PowerShell, JavaScript, Python, PHP, Bash, atau payload Base64 di sini..."
+              placeholder="Paste PowerShell, JavaScript, Python, PHP, Bash, or Base64 payload here..."
               className="w-full p-3 rounded-lg bg-[#090C11] border border-[#242D40] font-mono-tech text-xs text-slate-200 focus:outline-none focus:border-sky-500"
             />
           </div>

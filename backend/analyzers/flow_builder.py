@@ -108,81 +108,81 @@ def build_artifact_summary_lines(
     """Build plain-language deterministic 'what_is_it' and ordered 'what_it_does' steps."""
     if known_good_lib:
         what_is_it = (
-            f"{file_kind} ({filename}) cocok dengan library open-source dikenal: "
-            f"{known_good_lib['name']} ({known_good_lib['vendor']}), skor risiko {risk_score}/100 ({verdict})."
+            f"{file_kind} ({filename}) matches known open-source library: "
+            f"{known_good_lib['name']} ({known_good_lib['vendor']}), risk score {risk_score}/100 ({verdict})."
         )
         steps = [
-            f"Identitas Library: terdeteksi signature {', '.join(known_good_lib.get('matched_tokens', [])[:4])}.",
-            "Periksa hash dan signer untuk memverifikasi tidak dimodifikasi (DLL sideload/backdoor).",
+            f"Library Identity: matched signatures {', '.join(known_good_lib.get('matched_tokens', [])[:4])}.",
+            "Verify hash and signer to confirm it has not been tampered with (DLL sideloading/backdoor).",
         ]
         return what_is_it, steps
 
     traits: List[str] = []
     pk_prot = str((packer_report or {}).get("protector") or "")
     if packer_report and packer_report.get("is_static_blind_spot") and pk_prot:
-        traits.append(f"diproteksi {pk_prot} (static blind spot)")
+        traits.append(f"protected by {pk_prot} (static blind spot)")
     elif packed_suspect:
-        traits.append("terkompresi/packed berentropi tinggi")
+        traits.append("high-entropy packed/compressed sections")
     if packer_report and packer_report.get("masquerade_hint"):
         traits.append("unsigned masquerade hint (T1036.005)")
     if decoded_layers:
-        traits.append(f"mengandung {len(decoded_layers)} layer obfuscation/encoding")
+        traits.append(f"contains {len(decoded_layers)} obfuscation/encoding layer(s)")
     if xor_hits:
-        traits.append(f"{len(xor_hits)} string terenkripsi XOR")
+        traits.append(f"{len(xor_hits)} XOR-encrypted string(s)")
     if any(c.category == "injection" for c in caps):
-        traits.append("kapabilitas memory/process injection")
+        traits.append("memory/process injection capabilities")
     if any(c.category == "persistence" for c in caps):
-        traits.append("mekanisme persistence")
+        traits.append("persistence mechanisms")
     if any(c.category == "evasion" for c in caps):
-        traits.append("teknik evasion/anti-debug")
+        traits.append("evasion/anti-debug techniques")
     c2_high = [g for g in (domain_groups or []) if g.get("risk_tier") == "high"]
     if c2_high:
-        traits.append(f"{len(c2_high)} domain/IP berisiko tinggi")
+        traits.append(f"{len(c2_high)} high-risk domain(s)/IP(s)")
     elif embedded_urls or embedded_ips:
-        traits.append(f"endpoint eksternal ({len(embedded_urls)} URL, {len(embedded_ips)} IP)")
+        traits.append(f"external endpoints ({len(embedded_urls)} URL, {len(embedded_ips)} IP)")
     if embedded_carves:
-        traits.append(f"{len(embedded_carves)} payload/container tersemat")
+        traits.append(f"{len(embedded_carves)} embedded payload/container(s)")
 
     if traits:
-        what_is_it = f"{file_kind} ({filename}) terklasifikasi {verdict} ({risk_score}/100): {', '.join(traits[:4])}."
+        what_is_it = f"{file_kind} ({filename}) classified as {verdict} ({risk_score}/100): {', '.join(traits[:4])}."
     else:
-        what_is_it = f"{file_kind} ({filename}) terklasifikasi {verdict} ({risk_score}/100) tanpa indikator berbahaya kuat pada analisis statis."
+        what_is_it = f"{file_kind} ({filename}) classified as {verdict} ({risk_score}/100) with no strong malicious indicators in static analysis."
 
     steps: List[str] = []
     if packer_report and packer_report.get("is_static_blind_spot"):
-        steps.append(str(packer_report.get("static_limit_reason") or "Payload terenkripsi oleh packer/virtualizer."))
+        steps.append(str(packer_report.get("static_limit_reason") or "Payload encrypted by packer/virtualizer."))
         for rw in (packer_report.get("recommended_workflow") or [])[:2]:
-            steps.append(f"Langkah Lanjutan: {rw}")
+            steps.append(f"Next Step: {rw}")
     elif packed_suspect or decoded_layers or xor_hits:
         parts = []
         if packed_suspect:
-            parts.append("unpack/decrypt section berentropi tinggi")
+            parts.append("unpack/decrypt high-entropy sections")
         if decoded_layers:
             parts.append(f"decode {decoded_layers[0].layer}")
         if xor_hits:
             parts.append(f"decrypt XOR key {xor_hits[0].get('xor_key', '')}")
-        steps.append(f"Tahap Unpack/Decode: {', '.join(parts)}.")
+        steps.append(f"Unpack/Decode Stage: {', '.join(parts)}.")
 
     exec_caps = [c.capability for c in caps if c.category in ("execution", "injection")][:3]
     if exec_caps:
-        steps.append(f"Tahap Eksekusi: {', '.join(exec_caps)}.")
+        steps.append(f"Execution Stage: {', '.join(exec_caps)}.")
 
     ev_caps = [c.capability for c in caps if c.category in ("evasion", "persistence")][:3]
     if ev_caps:
-        steps.append(f"Tahap Evasion/Persistence: {', '.join(ev_caps)}.")
+        steps.append(f"Evasion/Persistence Stage: {', '.join(ev_caps)}.")
 
     if domain_groups:
         top_doms = [f"{g['domain']} ({g['category']})" for g in domain_groups[:3]]
-        steps.append(f"Tahap Jaringan: referensi domain {', '.join(top_doms)}.")
+        steps.append(f"Network Stage: references domains {', '.join(top_doms)}.")
     elif embedded_urls or embedded_ips:
         targets = (embedded_urls + embedded_ips)[:3]
-        steps.append(f"Tahap Jaringan: mengarah ke {', '.join(targets)}.")
+        steps.append(f"Network Stage: targets {', '.join(targets)}.")
 
     if embedded_carves:
-        steps.append(f"Payload Tersemat: terdeteksi {', '.join(c.magic_type for c in embedded_carves[:3])} di offset internal.")
+        steps.append(f"Embedded Payloads: detected {', '.join(c.magic_type for c in embedded_carves[:3])} at internal offsets.")
 
     if not steps:
-        steps.append("Tidak ditemukan alur eksekusi berbahaya otomatis; periksa tab Structure & Strings untuk verifikasi manual.")
+        steps.append("No automated malicious execution chain found; inspect Structure & Strings tabs for manual verification.")
 
     return what_is_it, steps
 

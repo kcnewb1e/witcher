@@ -687,7 +687,7 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
               <UploadSimple weight="duotone" className="w-4 h-4 text-purple-400" />
               <span>Dynamic Trace Comparison (Static vs Runtime)</span>
             </div>
-            <p className="text-[11px] text-slate-400">Upload JSON/CSV/text dari Sysmon, Procmon, PCAP, atau sandbox summary untuk cross-check prediksi statis.</p>
+            <p className="text-[11px] text-slate-400">Upload JSON/CSV/text from Sysmon, Procmon, PCAP, Zeek, HAR, or sandbox summaries to cross-check static predictions.</p>
           </div>
           <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1 rounded bg-purple-700 hover:bg-purple-600 text-[11px] font-semibold text-white">
             {traceBusy ? <CircleNotch className="w-3.5 h-3.5 animate-spin" /> : <UploadSimple className="w-3.5 h-3.5" />}
