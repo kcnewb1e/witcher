@@ -16,6 +16,7 @@ import binascii
 import bz2
 import io
 import lzma
+import os
 import re
 import shutil
 import subprocess
@@ -28,6 +29,7 @@ from backend.engine.artifact_models import ArtifactUnpackAttempt
 from .blob_analyzer import bytes_entropy
 
 MAX_UNPACK_OUT = 12 * 1024 * 1024
+MAX_UPX_OUT = 64 * 1024 * 1024
 MAX_UNPACK_RESULTS = 6
 # Hard decompression-bomb ceilings: cap per-member expansion, total archive expansion,
 # max member count, and compression ratio so a crafted 1 MB zip/zlib/xz cannot OOM the host.
@@ -109,6 +111,17 @@ def _add_shift(data: bytes, delta: int) -> bytes:
     return bytes((b + d) & 0xFF for b in data)
 
 
+def _find_upx_binary() -> Optional[str]:
+    """Locate the static `upx` binary across PATH and common macOS/Linux prefixes."""
+    found = shutil.which("upx")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/upx", "/usr/local/bin/upx", "/usr/bin/upx"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def _classify_unpacked_bytes(data: bytes) -> Optional[str]:
     """Return human label if bytes represent a real executable, archive, script, or readable payload."""
     if not data or len(data) < 32:
@@ -121,6 +134,8 @@ def _classify_unpacked_bytes(data: bytes) -> Optional[str]:
         return "ELF Binary"
     if data[:4] == b"PK\x03\x04":
         return "ZIP Archive"
+    if data[:4] == b"\xca\xfe\xba\xbe":
+        return "Java Class Bytecode"
     if data[:5] == b"%PDF-":
         return "PDF Document"
     sample = data[:4096]
@@ -302,24 +317,28 @@ def run_auto_unpack(
         return True
 
     # 1. UPX decompress (only if binary `upx` is installed and marker is present)
-    if upx_hint and shutil.which("upx"):
+    upx_bin = _find_upx_binary() if upx_hint else None
+    if upx_hint and upx_bin:
         with tempfile.NamedTemporaryFile(prefix="witcher_upx_", delete=False) as tf:
             tf.write(raw)
             src_p = tf.name
         out_p = src_p + ".unpacked"
         try:
-            proc = subprocess.run(["upx", "-d", "-o", out_p, src_p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
-            if proc.returncode == 0:
-                import os
-                if os.path.exists(out_p):
-                    unp = open(out_p, "rb").read(MAX_UNPACK_OUT)
+            proc = subprocess.run([upx_bin, "-d", "-o", out_p, src_p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
+            if proc.returncode == 0 and os.path.exists(out_p):
+                out_size = os.path.getsize(out_p)
+                if out_size > MAX_UPX_OUT:
+                    attempts.append(ArtifactUnpackAttempt(strategy="upx_decompress", target="full", status="skipped", entropy_before=overall_ent, detail=f"UPX output {out_size:,} B exceeds {MAX_UPX_OUT:,} B safety cap"))
+                else:
+                    with open(out_p, "rb") as uf:
+                        unp = uf.read(MAX_UPX_OUT)
                     _record_success("upx_decompress", "full", unp, "0x0", "", overall_ent)
             else:
-                attempts.append(ArtifactUnpackAttempt(strategy="upx_decompress", target="full", status="no_payload", entropy_before=overall_ent, detail="UPX decompress returned non-zero"))
+                stderr_snip = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()[:120]
+                attempts.append(ArtifactUnpackAttempt(strategy="upx_decompress", target="full", status="no_payload", entropy_before=overall_ent, detail=f"UPX decompress failed (rc={proc.returncode}): {stderr_snip or 'non-zero exit'}"))
         except Exception as exc:
             attempts.append(ArtifactUnpackAttempt(strategy="upx_decompress", target="full", status="error", entropy_before=overall_ent, detail=str(exc)[:120]))
         finally:
-            import os
             for p in (src_p, out_p):
                 if os.path.exists(p):
                     try:
@@ -424,6 +443,45 @@ def run_auto_unpack(
                     attempts.append(ArtifactUnpackAttempt(strategy="zip_extract", target="full", status="no_payload", entropy_before=overall_ent, detail=detail))
         except Exception as exc:
             attempts.append(ArtifactUnpackAttempt(strategy="zip_extract", target="full", status="error", entropy_before=overall_ent, detail=str(exc)[:120]))
+
+    # 4b. Embedded Base64 ZIP/JAR carving (e.g. Go binaries embedding Flink/Java exploit JARs as UEsDB...)
+    b64_zip_idx = 0
+    b64_zip_hits = 0
+    b64_zip_scan_limit = min(len(raw), 52 * 1024 * 1024)
+    while b64_zip_hits < 3 and len(recovered) < MAX_UNPACK_RESULTS:
+        pos = raw.find(b"UEsDB", b64_zip_idx, b64_zip_scan_limit)
+        if pos == -1:
+            break
+        b64_zip_idx = pos + 5
+        m_b64 = re.match(rb"[A-Za-z0-9+/=]{64,}", raw[pos : min(len(raw), pos + 4 * 1024 * 1024)])
+        if not m_b64:
+            continue
+        blob_b64 = m_b64.group(0)
+        pad = (-len(blob_b64)) % 4
+        try:
+            decoded_zip = base64.b64decode(blob_b64 + (b"=" * pad))
+            if decoded_zip[:4] != b"PK\x03\x04":
+                continue
+            with zipfile.ZipFile(io.BytesIO(decoded_zip)) as zf:
+                entries = [i for i in zf.infolist()[:MAX_ZIP_MEMBERS] if not i.is_dir() and i.file_size >= 32]
+                if not entries:
+                    continue
+                if _record_success("base64_zip_carve", "embedded_jar", decoded_zip, hex(pos), "base64", overall_ent):
+                    b64_zip_hits += 1
+                    # Also extract small high-value executable/bytecode members (e.g. .class) directly
+                    for info in entries[:3]:
+                        if info.compress_size > 0 and info.file_size / info.compress_size > MAX_DECOMPRESS_RATIO:
+                            continue
+                        if info.file_size > MAX_UNPACK_OUT:
+                            continue
+                        try:
+                            member_bytes = zf.read(info)
+                            if _classify_unpacked_bytes(member_bytes):
+                                _record_success("base64_zip_member", info.filename, member_bytes, hex(pos), "base64+zip", overall_ent)
+                        except Exception:
+                            continue
+        except Exception:
+            continue
 
     # 5. Full-file compressed stream carving (zlib / gzip / bzip2 / xz)
     scan_limit = min(len(raw), 15 * 1024 * 1024)

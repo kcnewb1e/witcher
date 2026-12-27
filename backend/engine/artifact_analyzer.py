@@ -514,6 +514,7 @@ async def analyze_artifact_flow(
         entry_label = ".init_array (.so)" if elf_meta.get("init_array") else "ELF _start / Entry"
         entry_offset = elf_meta["init_array"][0] if elf_meta.get("init_array") else elf_meta["entry_point"]
         packed_flag = packed_flag or bool(elf_meta["upx_packed"])
+        upx_hint = bool(elf_meta["upx_packed"])
         header_meta = {
             "type": elf_meta["type"],
             "is_shared": elf_meta["is_shared"],
@@ -524,6 +525,7 @@ async def analyze_artifact_flow(
             "needed_libs": elf_meta["needed_libs"],
             "init_array": elf_meta["init_array"],
             "go_info": go_meta,
+            "packer_hints": ["UPX"] if elf_meta["upx_packed"] else [],
         }
         if go_meta:
             for gsym in go_meta.get("symbols", [])[:15]:
@@ -1236,7 +1238,14 @@ async def analyze_artifact_flow(
         _attach_import_sink_nodes(rec, auto_import_sinks)
 
     # Automatic iterative static unpacking + AI-guided unpack strategist (depth <= 2)
-    should_unpack = run_unpack and depth < 2 and (packed_flag or bool(dotnet_meta) or bool(resources) or overlay_size >= 64 or ecosystem in ("archive", "unknown"))
+    should_unpack = run_unpack and depth < 2 and (
+        packed_flag
+        or bool(dotnet_meta)
+        or bool(resources)
+        or overlay_size >= 64
+        or ecosystem in ("archive", "unknown")
+        or b"UEsDB" in raw
+    )
     if should_unpack:
         sec_dicts = [s.model_dump() for s in sections]
         recovered_items, attempts = await asyncio.to_thread(
