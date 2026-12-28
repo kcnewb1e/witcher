@@ -102,8 +102,138 @@ def _compute_chain_of_custody(rec: Dict[str, Any]) -> Dict[str, Any]:
         "collected_at_utc": created_at,
         "report_generated_at_utc": generated_at,
         "evidence_digest_sha256": evidence_digest,
-        "integrity_note": "Evidence digest covers case_id, hashes, filename, verdict, IOCs, and YARA rule; recompute to verify report tamper.",
+        "integrity_note": "Evidence digest covers case_id, hashes, filename, verdict, IOCs, and YARA rule; recompute to detect post-export tampering.",
     }
+
+
+def _short_word_truncate(text: str, limit: int) -> str:
+    """Truncate at a word boundary with an ellipsis instead of slicing mid-word."""
+    s = str(text or "").strip()
+    if len(s) <= limit:
+        return s
+    cut = s[:limit].rstrip()
+    if " " in cut:
+        cut = cut[: cut.rfind(" ")]
+    else:
+        cut = cut[:limit]
+    return cut.rstrip(" ,;:-") + "..."
+
+
+def _fmt_bytes(n: Any, decimals: int = 1) -> str:
+    """Format a byte count into a compact human-readable value."""
+    try:
+        v = float(n or 0)
+    except Exception:
+        return "-"
+    if v >= 1024 * 1024:
+        return f"{v / (1024 * 1024):.{decimals}f} MB"
+    if v >= 1024:
+        return f"{v / 1024:.{decimals}f} KB"
+    return f"{int(v)} B"
+
+
+def _clean_prose_text(text: str) -> str:
+    """Normalize legacy Indonesian merge phrases, ASCII arrows, and long hashes in report prose."""
+    s = str(text or "")
+
+    def _unpack_en(m: re.Match) -> str:
+        method = (m.group(1) or "").strip().strip("()")
+        rest = re.sub(r"\s{2,}", " ", m.group(2)).strip()
+        return f"Unpacked ({method}) revealing {rest}" if rest else f"Unpacked ({method})"
+
+    s = re.sub(r"Berhasil\s+di-unpack\s*\(([^)]*)\)\s*(?:mengungkap\s*)?(.*)", _unpack_en, s, flags=re.IGNORECASE)
+    s = re.sub(r"teridentifikasi", "identified", s, flags=re.IGNORECASE)
+    s = re.sub(r",?\s*bukan\s+malware\s+stage-2", " (known-good OSS, not stage-2 malware)", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s*->\s*", " \u2192 ", s)
+    return re.sub(r"\b([0-9a-fA-F]{64})\b", lambda m: m.group(1)[:8] + "..." + m.group(1)[-8:], s)
+
+
+def _defang_ip_ports(text: str) -> str:
+    """Defang IPv4 addresses even when they carry a :port suffix."""
+    return re.sub(
+        r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?\b",
+        lambda m: f"{m.group(1)}[.]{m.group(2)}[.]{m.group(3)}[.]{m.group(4)}" + (f":{m.group(5)}" if m.group(5) else ""),
+        str(text or ""),
+    )
+
+
+def _format_cap_source(src_raw: str) -> str:
+    """Render capability provenance as a clean pill plus untruncated detail."""
+    s = str(src_raw or "").strip()
+    if s.startswith("decoded:"):
+        detail = s[len("decoded:"):].strip()
+        inner = ""
+        m = re.match(r"^(.*?)\s*\((import:[^)]+)\)\s*$", detail)
+        if m:
+            detail = m.group(1).strip()
+            inner = m.group(2).strip()
+        # Keep provenance labels untruncated: the Source column wraps cleanly via CSS
+        sub = detail + (f" \u00b7 {inner}" if inner else "")
+        body = f"<span class='src-pill src-decoded'>DECODED</span><div class='src-sub'>{_h(sub or 'decoded layer')}</div>"
+        return body
+    if s.startswith("import:"):
+        detail = s[len("import:"):].strip()
+        return f"<span class='src-pill src-import'>IMPORT</span><div class='src-sub'>{_h(detail or 'binary import')}</div>"
+    detail = s.split(":", 1)[-1].strip() if s else "static"
+    return f"<span class='src-pill src-static'>STATIC</span><div class='src-sub'>{_h(detail or 'static')}</div>"
+
+
+def _render_mitre_pills(value: Any) -> str:
+    """Render one or more ATT&CK IDs as non-breaking pills."""
+    if isinstance(value, (list, tuple)):
+        ids = [str(v).strip() for v in value if str(v).strip()]
+    else:
+        ids = [p.strip() for p in re.split(r"[,;/\s]+", str(value or "")) if p.strip()]
+    if not ids:
+        return "-"
+    return "".join(f"<span class='mitre-pill'>{_h(mid)}</span>" for mid in ids)
+
+
+def _highlight_yara(code: str) -> str:
+    """HTML-escape YARA source and apply lightweight syntax highlighting.
+
+    WeasyPrint does not support CSS generated text, so token spans are emitted directly.
+    """
+    import html as _html_mod
+
+    out: List[str] = []
+    pat = re.compile(
+        r'(?P<comment>//[^\n]*)|'
+        r'(?P<str>"(?:\\.|[^"\\])*"|/(?:\\.|[^/\\\n])+/[a-z]*)'
+        r'|(?P<hex>\{[^}]*\})'
+        r'|(?P<num>\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b)'
+        r'|(?P<word>\b[A-Za-z_][A-Za-z0-9_]*\b)'
+    )
+    keywords = {
+        "rule", "private", "global", "meta", "strings", "condition", "import",
+        "and", "or", "not", "all", "any", "of", "them", "for", "in", "at", "filesize", "entrypoint",
+    }
+    pos = 0
+    for m in pat.finditer(code):
+        if m.start() > pos:
+            out.append(_html_mod.escape(code[pos:m.start()]))
+        txt = m.group(0)
+        kind = m.lastgroup or ""
+        if kind == "comment":
+            cls = "yk-cmt"
+        elif kind == "str":
+            cls = "yk-str"
+        elif kind == "hex":
+            cls = "yk-hex"
+        elif kind == "num":
+            cls = "yk-num"
+        else:
+            if txt in keywords:
+                cls = "yk-kw"
+            elif txt.startswith("$"):
+                cls = "yk-var"
+            else:
+                cls = ""
+        out.append(f"<span class='{cls}'>{_html_mod.escape(txt)}</span>" if cls else _html_mod.escape(txt))
+        pos = m.end()
+    if pos < len(code):
+        out.append(_html_mod.escape(code[pos:]))
+    return "".join(out)
 
 
 def _build_static_confidence_profile(rec: Dict[str, Any]) -> Dict[str, Any]:
@@ -461,11 +591,16 @@ def _svg_bar_chart(sections: List[Dict[str, Any]], overall_entropy: float) -> st
     palette_lo = "#94a3b8"   # Cool silver (< 5.0)
 
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" style="display:block;width:100%;height:auto;">']
-    # Y-axis gridlines & labels (0, 4, 8)
-    for tick in (0, 4, 8):
+    # Y-axis gridlines & labels (0..8 at 2-point intervals) plus a 7.0 unpack threshold line
+    for tick in (0, 2, 4, 6, 8):
         y = pad_t + chart_h - (tick / 8.0) * chart_h
         parts.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{w - pad_r}" y2="{y:.1f}" stroke="#e2e8f0" stroke-width="0.9" />')
         parts.append(f'<text x="{pad_l - 6}" y="{y + 3:.1f}" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="7.5" fill="#64748b">{tick}</text>')
+
+    # Label the dashed high-entropy threshold (7.0) in the right gutter
+    thr_y = pad_t + chart_h - (7.0 / 8.0) * chart_h
+    parts.append(f'<line x1="{pad_l}" y1="{thr_y:.1f}" x2="{w - pad_r}" y2="{thr_y:.1f}" stroke="#dc2626" stroke-width="0.8" stroke-dasharray="3 2" stroke-opacity="0.65" />')
+    parts.append(f'<text x="{w - pad_r}" y="{thr_y - 2.6:.1f}" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="6" fill="#b91c1c">7.0</text>')
 
     # Bars
     for idx, (label, val) in enumerate(items):
@@ -505,7 +640,7 @@ def _svg_pie_chart(rec: Dict[str, Any]) -> str:
         rest = sum(v for _, v in ordered[3:])
         ordered = top3 + [("Other", rest)]
 
-    colors = ["#dc2626", "#111827", "#64748b", "#e2e8f0"]
+    colors = ["#dc2626", "#111827", "#64748b", "#cbd5e1"]
     total = float(sum(v for _, v in ordered)) or 1.0
     cx, cy, r = 56, 56, 50
 
@@ -524,25 +659,34 @@ def _svg_pie_chart(rec: Dict[str, Any]) -> str:
             large = 1 if frac > 0.5 else 0
             fill = colors[idx % len(colors)]
             slices.append(
-                f'<path d="M {cx} {cy} L {x1:.2f} {y1:.2f} A {r} {r} 0 {large} 1 {x2:.2f} {y2:.2f} Z" fill="{fill}" />'
+                f'<path d="M {cx} {cy} L {x1:.2f} {y1:.2f} A {r} {r} 0 {large} 1 {x2:.2f} {y2:.2f} Z" fill="{fill}" stroke="#ffffff" stroke-width="1.2" />'
             )
             angle = next_angle
 
     # Small crisp inner white dot for refined editorial donut feel
     slices.append(f'<circle cx="{cx}" cy="{cy}" r="18" fill="#ffffff" />')
     svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 112" width="104" height="104" style="display:block;flex-shrink:0;">'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 112 112" width="102" height="102" style="display:block;margin-left:auto;flex-shrink:0;">'
         + "".join(slices)
         + "</svg>"
     )
 
+    # Largest-remainder rounding so displayed percentages always sum to 100
+    raw_pcts = [(val / total) * 100.0 for _, val in ordered]
+    floors = [int(p) for p in raw_pcts]
+    remainder = 100 - sum(floors)
+    order = sorted(range(len(floors)), key=lambda i: (raw_pcts[i] - floors[i]), reverse=True)
+    pcts = list(floors)
+    for i in order[: max(0, remainder)]:
+        pcts[i] += 1
+
     legend_rows = []
     for idx, (label, val) in enumerate(ordered):
-        pct = int(round((val / total) * 100))
+        pct = pcts[idx]
         color = colors[idx % len(colors)]
-        border = "1px solid #cbd5e1" if color == "#e2e8f0" else "none"
+        border = "1px solid #94a3b8" if color == "#cbd5e1" else "none"
         legend_rows.append(
-            f"<div class='leg-row'><span class='leg-dot' style='background:{color};border:{border};'></span>"
+            f"<div class='leg-row'><span class='leg-dot-cell'><span class='leg-dot' style='background:{color};border:{border};'></span></span>"
             f"<span class='leg-lbl'>{_h(label[:18])}</span><span class='leg-val'>{pct}%</span></div>"
         )
     return (
@@ -649,7 +793,7 @@ def _svg_flow_dag(rec: Dict[str, Any]) -> str:
 
     # Dynamic wide horizontal canvas matching the Witcher UI workbench
     vb_w = max(960, 120 + n_cols * 220)
-    vb_h = max(430, min(580, 90 + max_in_col * 84))
+    vb_h = max(470, min(600, 100 + max_in_col * 86))
     pad_x = 86
     pad_y = 58
     usable_w = max(1, vb_w - pad_x * 2)
@@ -818,7 +962,7 @@ def _svg_flow_dag(rec: Dict[str, Any]) -> str:
         )
         parts.append(_arrowhead(tx, ty, tdx, tdy, ecolor))
         if lbl:
-            short_lbl = lbl[:14]
+            short_lbl = _defang_ip_ports(lbl)[:16]
             lw = max(38, len(short_lbl) * 4.5 + 10)
             parts.append(
                 f'<rect x="{mx - lw/2:.1f}" y="{my - 7.5:.1f}" width="{lw:.1f}" height="14" rx="7" '
@@ -834,7 +978,7 @@ def _svg_flow_dag(rec: Dict[str, Any]) -> str:
         shape, stroke, tint, icon_kind = _node_style(n)
         risk = int(n.get("risk_score") or 0)
         is_choke = bool(n.get("is_choke_point")) or (indeg.get(nid, 0) + outdeg.get(nid, 0) >= 3)
-        label = str(n.get("label") or nid).strip()
+        label = _defang_ip_ports(str(n.get("label") or nid).strip())
         if len(label) > 22:
             label = label[:20] + ".."
 
@@ -856,28 +1000,34 @@ def _svg_flow_dag(rec: Dict[str, Any]) -> str:
         # Inner vector icon
         parts.append(_icon_svg(icon_kind, cx, cy, "#f8fafc" if stroke != "#f59e0b" else "#fde68a"))
 
-        # Top-left CHOKE PT pill
+        # Top-left CHOKE PT pill (lifted clear of the node halo)
         if is_choke:
             parts.append(
-                f'<rect x="{cx - 42:.1f}" y="{cy - 36:.1f}" width="44" height="14" rx="4" fill="#c2410c" stroke="#fb923c" stroke-width="0.7"/>'
-                f'<text x="{cx - 20:.1f}" y="{cy - 26.5:.1f}" text-anchor="middle" '
+                f'<rect x="{cx - 42:.1f}" y="{cy - 48:.1f}" width="44" height="13" rx="4" fill="#c2410c" stroke="#fb923c" stroke-width="0.7"/>'
+                f'<text x="{cx - 20:.1f}" y="{cy - 39.2:.1f}" text-anchor="middle" '
                 f'font-family="DejaVu Sans, sans-serif" font-size="6.1" font-weight="700" fill="#ffffff">CHOKE PT</text>'
             )
 
-        # Top-right % badge
+        # Top-right % badge (lifted clear of the node halo)
         if risk > 0:
             parts.append(
-                f'<rect x="{cx + 12:.1f}" y="{cy - 35:.1f}" width="26" height="13" rx="6.5" fill="#0f172a" stroke="{stroke}" stroke-width="1"/>'
-                f'<text x="{cx + 25:.1f}" y="{cy - 26.2:.1f}" text-anchor="middle" '
+                f'<rect x="{cx + 12:.1f}" y="{cy - 47:.1f}" width="26" height="13" rx="6.5" fill="#0f172a" stroke="{stroke}" stroke-width="1"/>'
+                f'<text x="{cx + 25:.1f}" y="{cy - 38.2:.1f}" text-anchor="middle" '
                 f'font-family="DejaVu Sans Mono, monospace" font-size="6.1" font-weight="700" fill="#f8fafc">{risk}%</text>'
             )
 
         # Centered label underneath node
         parts.append(
-            f'<text x="{cx:.1f}" y="{cy + 40:.1f}" text-anchor="middle" '
+            f'<text x="{cx:.1f}" y="{cy + 46:.1f}" text-anchor="middle" '
             f'font-family="DejaVu Sans, sans-serif" font-size="8.4" font-weight="700" fill="#f1f5f9">{_h(label)}</text>'
         )
 
+    # Compact shape legend along the bottom edge of the canvas
+    parts.append(
+        f'<text x="{pad_x / 2:.1f}" y="{vb_h - 12:.1f}" font-family="DejaVu Sans, sans-serif" font-size="7" fill="#94a3b8">'
+        '&#9679; Process/Entry &nbsp;&nbsp; &#9670; Persistence/Guard &nbsp;&nbsp; &#11047; Network &nbsp;&nbsp; | &nbsp;&nbsp; Dashed edge = behavioral transition'
+        '</text>'
+    )
     parts.append("</svg>")
     return "".join(parts)
 
@@ -894,32 +1044,65 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
     verdict_short = "HIGH RISK" if score >= 75 else ("MEDIUM RISK" if score >= 45 else "LOW RISK")
     logo_uri = _logo_data_uri()
 
+    def _clean_highlight(s: str) -> str:
+        t = _clean_prose_text(s)
+        t = t.replace("Dynamic DLL loading (Unicode), Dynamic DLL loading", "Dynamic DLL loading (A/W)")
+        t = re.sub(r",?\s*Dynamic DLL loading\s*\.?$", "", t)
+        t = _defang_ip_ports(t)
+        return t
+
     raw_steps = [str(s) for s in (rec.get("what_it_does") or [])]
     highlight_steps = raw_steps[:3] if raw_steps else ["Static parsing completed with zero sample execution."]
     highlights_html = "".join(
         f"<div class='hl-item'><span class='hl-cell-icon'><span class='hl-circle'>&#8594;</span></span>"
-        f"<span class='hl-text'>{_h(_defang_text(s[:160]))}</span></div>"
+        f"<span class='hl-text'>{_h(_short_word_truncate(_clean_highlight(s), 145))}</span></div>"
         for s in highlight_steps
     )
 
     filename = str(rec.get("filename") or "artifact")
-    short_name = filename if len(filename) <= 44 else (filename[:28] + "..." + filename[-12:])
-    summary_text = _defang_text(str(rec.get("what_is_it") or rec.get("ai_summary") or ""))
+    short_name = filename if len(filename) <= 44 else (filename[:24] + "..." + filename[-12:])
+    summary_text = _clean_prose_text(str(rec.get("what_is_it") or rec.get("ai_summary") or ""))
+    summary_text = summary_text.replace("(0 URL, ", "(").replace(", 0 URL", "")
+    summary_text = re.sub(r"\b1 embedded payload/container\(s\)", "1 embedded payload", summary_text)
+    summary_text = summary_text.replace("PE EXE (Executable)", "PE32+ executable")
+    # Defang after prose cleanup so URLs/emails/IPs in the Executive Summary stay neuted
+    summary_text = _defang_text(summary_text)
     overall_ent = float(rec.get("overall_entropy") or 0.0)
     size_bytes = int(rec.get("size_bytes") or 0)
-    size_kb = f"{size_bytes / 1024:.1f} KB" if size_bytes >= 1024 else f"{size_bytes} B"
+    size_kb = _fmt_bytes(size_bytes)
     n_urls = len(rec.get("embedded_urls") or [])
     n_ips = len(rec.get("embedded_ips") or [])
     n_layers = len(rec.get("decoded_layers") or [])
+    n_unpacked = len(rec.get("unpacked_children") or [])
+    n_caps = len(rec.get("capabilities") or [])
+    n_mitre = len({
+        m for c in (rec.get("capabilities") or [])
+        for m in re.split(r"[,;/\s]+", str(c.get("mitre") or "")) if m
+    })
     packed_flag = "Yes (high entropy / packer signals)" if rec.get("packed_suspect") else "No obvious packer overlay"
 
+    if n_unpacked > 0:
+        unpack_line = f"Unpacked stage(s): {n_unpacked}; decoded layer(s): {n_layers}."
+    else:
+        unpack_line = f"Decoded layers recovered: {n_layers}."
     analysis_1 = (
-        f"Entropy measured at {overall_ent:.3f} across {size_kb} ({_h(rec.get('file_kind'))}). "
-        f"Packed suspect: {packed_flag}. Decoded layers recovered: {n_layers}."
+        f"Entropy measured at {overall_ent:.3f} across {size_kb} ({rec.get('file_kind') or 'unknown'}). "
+        f"Packed suspect: {packed_flag}. {unpack_line}"
     )
+
+    url_lbl = f"{n_urls} defanged URL{'s' if n_urls != 1 else ''}"
+    ip_lbl = f"{n_ips} IP indicator{'s' if n_ips != 1 else ''}"
+    if n_urls and n_ips:
+        ioc_phrase = f"{url_lbl} and {ip_lbl}"
+    elif n_ips:
+        ioc_phrase = ip_lbl
+    elif n_urls:
+        ioc_phrase = url_lbl
+    else:
+        ioc_phrase = "no network indicators"
     analysis_2 = (
-        f"Static sweep identified {n_urls} defanged URL(s) and {n_ips} IP indicator(s). "
-        f"Evidence digest is anchored in Chain of Custody to detect post-export tampering."
+        f"Static sweep identified {ioc_phrase}. "
+        "Evidence digest is anchored in Chain of Custody to detect post-export tampering."
     )
     if conf["level"] == "limited":
         verdict_note = (
@@ -929,7 +1112,7 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
     elif score >= 45:
         verdict_note = (
             f"Scored {score}/100 ({verdict_short}). Treat this sample as untrusted: isolate affected endpoints, "
-            f"hunt for the defanged indicators below, and validate the draft YARA rule before deployment."
+            f"hunt for the defanged indicators in the IOC section, and validate the draft YARA rule before deployment."
         )
     else:
         verdict_note = (
@@ -944,43 +1127,47 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
     nodes = (rec.get("flow_graph") or {}).get("nodes") or []
     flow_rows = "".join(
         f"<tr><td class='num'>{i}</td><td><span class='stage-pill'>{_h(n.get('stage'))}</span></td>"
-        f"<td><strong>{_h(n.get('label'))}</strong></td>"
-        f"<td>{_h(n.get('subtitle') or '-')}</td>"
-        f"<td><code>{_h(', '.join((n.get('ttp') or {}).get('mitre') or []) or '-')}</code></td></tr>"
+        f"<td><strong>{_h(_defang_ip_ports(n.get('label')))}</strong></td>"
+        f"<td>{_h(_defang_ip_ports(_clean_prose_text(n.get('subtitle') or '-')))}</td>"
+        f"<td>{_render_mitre_pills((n.get('ttp') or {}).get('mitre'))}</td></tr>"
         for i, n in enumerate(nodes, start=1)
     )
     dec_html = "".join(
         f"<div class='card'><div class='card-h'><span class='card-t'>{_h(d.get('layer'))}</span>"
         f"<span class='card-m'>{_h(d.get('source_ref') or d.get('encoding'))}</span></div>"
-        f"<pre>{_h(d.get('output'))}</pre></div>"
+        f"<pre>{_h(_defang_ip_ports(str(d.get('output') or '')))}</pre></div>"
         for d in (rec.get("decoded_layers") or [])[:8]
     )
     sec_rows = []
-    for s in (rec.get("sections") or [])[:20]:
+    sections_list = (rec.get("sections") or [])[:20]
+    has_sec_notes = any(str(s.get("note") or "").strip() for s in sections_list)
+    for s in sections_list:
         ent_v = float(s.get("entropy") or 0.0)
         bar_pct = max(2, min(100, int((ent_v / 8.0) * 100)))
         bar_c = "#dc2626" if ent_v >= 7.0 else ("#1e293b" if ent_v >= 5.0 else "#94a3b8")
+        note_td = f"<td>{_h(s.get('note') or '-')}</td>" if has_sec_notes else ""
         sec_rows.append(
             f"<tr><td><code>{_h(s.get('name'))}</code></td><td><code>{hex(int(s.get('offset') or 0))}</code></td>"
-            f"<td>{_h(s.get('size'))}</td>"
+            f"<td class='num-r'>{_h(_fmt_bytes(s.get('size')))}</td>"
             f"<td><div class='ent-wrap'><span class='ent-num'>{ent_v:.2f}</span>"
             f"<span class='ent-track'><span class='ent-fill' style='width:{bar_pct}%;background:{bar_c};'></span></span></div></td>"
-            f"<td>{_h(''.join(s.get('flags') or []))}</td><td>{_h(s.get('note') or '-')}</td></tr>"
+            f"<td>{_h(''.join(s.get('flags') or []))}</td>{note_td}</tr>"
         )
     sec_rows_html = "".join(sec_rows)
+    sec_notes_th = "<th style='width:24%'>Notes</th>" if has_sec_notes else ""
+    sec_thead = (
+        "<th style='width:15%'>Name</th><th style='width:11%'>Offset</th><th style='width:11%'>Size</th>"
+        "<th style='width:19%'>Entropy</th><th style='width:8%'>Flags</th>" + sec_notes_th
+    )
+
     def _cap_src_pill(src_raw: str) -> str:
-        s = (src_raw or "").strip()
-        if s.startswith("decoded:"):
-            return f"<span class='src-pill src-decoded'>DECODED</span><div class='src-sub'>{_h(s[8:34])}</div>"
-        if s.startswith("import:"):
-            return f"<span class='src-pill src-import'>IMPORT</span><div class='src-sub'>{_h(s[7:30])}</div>"
-        sub = s.split(":", 1)[-1][:24] if s else "static"
-        return f"<span class='src-pill src-static'>STATIC</span><div class='src-sub'>{_h(sub)}</div>"
+        return _format_cap_source(src_raw)
 
     cap_rows = "".join(
-        f"<tr><td><code>{_h(c.get('indicator'))}</code></td><td>{_h(c.get('capability'))}</td>"
+        f"<tr><td><code>{_h(_defang_ip_ports(c.get('indicator')))}</code></td><td>{_h(_defang_ip_ports(_clean_prose_text(c.get('capability'))))}</td>"
         f"<td>{_cap_src_pill(str(c.get('source_ref') or ''))}</td>"
-        f"<td>{_h(c.get('category'))}</td><td><code>{_h(c.get('mitre') or '-')}</code></td></tr>"
+        f"<td><span class='cat-lbl'>{_h(str(c.get('category') or '').replace('_', ' ').title())}</span></td>"
+        f"<td>{_render_mitre_pills(c.get('mitre'))}</td></tr>"
         for c in (rec.get("capabilities") or [])[:30]
     )
     ioc_items = "".join(
@@ -991,7 +1178,19 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
         f"<li><span class='tag tag-ip'>IP</span> <code>{_h(_defang_text(str(ip)))}</code></li>"
         for ip in (rec.get("embedded_ips") or [])
     )
-    yara_block = _h(rec.get("yara_draft") or "")
+    yara_raw = str(rec.get("yara_draft") or "")
+    yara_display = re.sub(
+        r'(description\s*=\s*)"Auto-generated detection draft for [^"]*"',
+        lambda m: f'{m.group(1)}"Auto-generated detection draft for {coc["case_id"]} ({short_name})"',
+        yara_raw,
+    )
+    # Defang IPv4 addresses inside YARA comments too so no live IOC leaks into the PDF/HTML
+    yara_display = re.sub(
+        r"(//[^\n]*)",
+        lambda m: _defang_ip_ports(m.group(1)),
+        yara_display,
+    )
+    yara_block = _highlight_yara(yara_display)
     guard_rows_html = "".join(
         f"<tr><td><span class='guard-pill'>{_h(g['kind'])}</span></td>"
         f"<td><code>{_h(g['mitre'])}</code></td>"
@@ -1031,11 +1230,81 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
     logo_sm = f"<img class='run-logo' src='{logo_uri}' alt='Witcher'>" if logo_uri else ""
 
     # Inline minimal crisp icons matching editorial style
-    icon_shield = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#b91c1c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>'
+    icon_chip = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#b91c1c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/></svg>'
     icon_net = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#b91c1c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>'
-    icon_action = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>'
+    if score >= 45:
+        icon_action = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L2.5 20h19L12 3z"/><path d="M12 9.5v5"/><circle cx="12" cy="17.2" r="0.9" fill="#ffffff" stroke="none"/></svg>'
+    else:
+        icon_action = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>'
 
     footer_left = f"witcher-artifact-flow  |  {_h(coc['case_id'])}"
+
+    # Dynamically numbered appendix sections so no number is skipped when a section is empty
+    sec_idx = {"i": 0}
+
+    def _next_num() -> str:
+        sec_idx["i"] += 1
+        return f"{sec_idx['i']:02d}."
+
+    appendix_parts: List[str] = []
+    if dag_svg:
+        appendix_parts.append(
+            f"<h2><span class='sec-num'>{_next_num()}</span> Behavioral Flow Graph (DAG)</h2>"
+            f"<div class='dag-box'>{dag_svg}</div>"
+        )
+    appendix_parts.append(
+        f"<h2><span class='sec-num'>{_next_num()}</span> Static Confidence &amp; Analysis Limits</h2>"
+        f"{conf_card_html}"
+    )
+    if flow_rows:
+        appendix_parts.append(
+            f"<h2><span class='sec-num'>{_next_num()}</span> Execution &amp; Behavioral Flow</h2>"
+            "<table><thead><tr><th style='width:5%'>#</th><th style='width:18%'>Stage</th>"
+            "<th style='width:24%'>Node</th><th style='width:37%'>Detail</th><th style='width:16%'>MITRE</th>"
+            f"</tr></thead><tbody>{flow_rows}</tbody></table>"
+        )
+    if dec_html:
+        appendix_parts.append(
+            f"<h2><span class='sec-num'>{_next_num()}</span> Deobfuscated / Decoded Layers</h2>{dec_html}"
+        )
+    appendix_parts.append(
+        f"<h2><span class='sec-num'>{_next_num()}</span> Chain of Custody</h2>"
+        "<div class='coc'><table class='coc-tbl'><tbody>"
+        f"<tr><td class='coc-k'>Case ID</td><td class='coc-v'>{_h(coc['case_id'])}</td></tr>"
+        f"<tr><td class='coc-k'>Artifact SHA-256</td><td class='coc-v'>{_h(coc['artifact_sha256'])}</td></tr>"
+        f"<tr><td class='coc-k'>Evidence Digest</td><td class='coc-v'>{_h(coc['evidence_digest_sha256'])}</td></tr>"
+        f"<tr><td class='coc-k'>Collected (UTC)</td><td class='coc-v'>{_h(coc['collected_at_utc'])}</td></tr>"
+        f"<tr><td class='coc-k'>Generated (UTC)</td><td class='coc-v'>{_h(coc['report_generated_at_utc'])}</td></tr>"
+        "</tbody></table>"
+        f"<div class='coc-note'>{_h(coc['integrity_note'])}</div>"
+        "</div>"
+    )
+    if sec_rows_html:
+        appendix_parts.append(
+            f"<h2><span class='sec-num'>{_next_num()}</span> Binary Sections &amp; Entropy</h2>"
+            f"<table><thead><tr>{sec_thead}</tr></thead><tbody>{sec_rows_html}</tbody></table>"
+        )
+    if cap_rows:
+        appendix_parts.append(
+            f"<h2><span class='sec-num'>{_next_num()}</span> Capabilities &amp; MITRE ATT&amp;CK</h2>"
+            "<table><thead><tr><th style='width:22%'>Indicator</th><th style='width:31%'>Capability</th>"
+            "<th style='width:22%'>Source</th><th style='width:11%'>Category</th><th style='width:14%'>MITRE</th>"
+            f"</tr></thead><tbody>{cap_rows}</tbody></table>"
+        )
+    if ioc_items:
+        appendix_parts.append(
+            f"<h2><span class='sec-num'>{_next_num()}</span> Extracted Network IOCs (Defanged)</h2>"
+            f"<ul class='ioc-list'>{ioc_items}</ul>"
+        )
+    if yara_block:
+        appendix_parts.append(
+            f"<h2><span class='sec-num'>{_next_num()}</span> Auto-Generated YARA Draft</h2>"
+            "<div class='yara-card'>"
+            "<div class='yara-head'><span class='yara-head-l'>DETECTION DRAFT</span>"
+            "<span class='yara-head-r'>TLP:AMBER &middot; VALIDATE BEFORE DEPLOYMENT</span></div>"
+            f"<pre class='yara-pre'>{yara_block}</pre></div>"
+        )
+    appendix_body_html = "\n".join(appendix_parts)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1045,14 +1314,18 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
 <style>
   @page {{
     size: A4;
-    margin: 14mm 14mm 16mm 14mm;
+    margin: 20mm 14mm 16mm 14mm;
+    @top-center {{ content: element(runbar); width: 100%; vertical-align: bottom; }}
     @bottom-left {{ content: "{footer_left}"; font-size: 7pt; color: #64748b; font-family: DejaVu Sans, sans-serif; }}
+    @bottom-center {{ content: "TLP:AMBER"; font-size: 7pt; color: #b45309; font-family: DejaVu Sans Mono, monospace; font-weight: 700; letter-spacing: 0.4px; }}
     @bottom-right {{ content: "Page " counter(page) " of " counter(pages); font-size: 7pt; color: #64748b; font-family: DejaVu Sans, sans-serif; }}
   }}
   @page :first {{
     margin: 0 0 14mm 0;
-    @bottom-left {{ content: "witcher-artifact-flow  |  Zero-execution static analysis"; font-size: 7.2pt; color: #475569; font-family: DejaVu Sans, sans-serif; padding-left: 14mm; }}
-    @bottom-right {{ content: "Page " counter(page) " of " counter(pages); font-size: 7.2pt; color: #475569; font-family: DejaVu Sans, sans-serif; padding-right: 14mm; }}
+    @top-center {{ content: none; }}
+    @bottom-left {{ content: "witcher-artifact-flow  |  Zero-execution static analysis"; font-size: 7pt; color: #64748b; font-family: DejaVu Sans, sans-serif; padding-left: 14mm; }}
+    @bottom-center {{ content: "TLP:AMBER"; font-size: 7pt; color: #b45309; font-family: DejaVu Sans Mono, monospace; font-weight: 700; letter-spacing: 0.4px; }}
+    @bottom-right {{ content: "Page " counter(page) " of " counter(pages); font-size: 7pt; color: #64748b; font-family: DejaVu Sans, sans-serif; padding-right: 14mm; }}
   }}
   * {{ box-sizing: border-box; }}
   body {{
@@ -1144,19 +1417,34 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
   }}
   .meta-float {{
     margin-top: -11mm;
-    margin-bottom: 7mm;
-    width: 58%;
+    margin-bottom: 6mm;
+    width: 100%;
+    display: table;
+    table-layout: fixed;
     background: {tint_bg};
     border: 1px solid {tint_border};
     border-left: 4px solid {accent};
-    padding: 9px 14px;
+    padding: 8px 14px;
     border-radius: 2px 6px 6px 2px;
     font-size: 7.8pt;
     color: #1e293b;
   }}
+  .meta-float-l {{
+    display: table-cell;
+    width: 62%;
+    vertical-align: middle;
+    padding-right: 10px;
+  }}
+  .meta-float-r {{
+    display: table-cell;
+    width: 38%;
+    vertical-align: middle;
+    text-align: right;
+  }}
   .meta-float-row {{
     margin-bottom: 2.5px;
     word-break: break-all;
+    overflow-wrap: anywhere;
   }}
   .meta-float-row strong {{
     color: #0f172a;
@@ -1164,17 +1452,19 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
   }}
   .risk-pill {{
     display: inline-block;
-    margin-top: 5px;
+    margin-top: 4px;
     background: {accent};
     color: #ffffff;
-    font-size: 6.8pt;
+    font-family: DejaVu Sans Mono, monospace;
+    font-size: 6.7pt;
     font-weight: 700;
-    letter-spacing: 0.7px;
+    letter-spacing: 0.45px;
     line-height: 1.1;
-    padding: 3.5px 9px;
+    padding: 4px 10px;
     border-radius: 999px;
     text-transform: uppercase;
     vertical-align: middle;
+    white-space: nowrap;
   }}
 
   /* === 2-COLUMN EDITORIAL GRID === */
@@ -1213,6 +1503,8 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
     color: #334155;
     line-height: 1.56;
     margin: 0 0 8px 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }}
   .id-strip {{
     background: #f8fafc;
@@ -1258,6 +1550,8 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
     font-size: 8.1pt;
     color: #1f2937;
     line-height: 1.44;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }}
 
   /* === ICON CALLOUT BLOCKS === */
@@ -1300,6 +1594,8 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
     font-size: 8pt;
     color: #334155;
     line-height: 1.48;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }}
 
   /* === PIE LEGEND === */
@@ -1324,36 +1620,75 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
     font-size: 7.4pt;
     color: #334155;
   }}
+  .leg-dot-cell {{
+    display: table-cell;
+    width: 15px;
+    vertical-align: middle;
+  }}
   .leg-dot {{
     display: inline-block;
     width: 9px;
     height: 9px;
     border-radius: 2px;
-    margin-right: 6px;
     vertical-align: middle;
   }}
-  .leg-lbl {{ display: table-cell; vertical-align: middle; }}
+  .leg-lbl {{ display: table-cell; vertical-align: middle; padding-left: 2px; }}
   .leg-val {{ display: table-cell; text-align: right; vertical-align: middle; font-weight: 700; color: #0f172a; font-family: DejaVu Sans Mono, monospace; font-size: 7pt; width: 32px; }}
+
+  /* === PAGE 1 BOTTOM KPI STRIP === */
+  .kpi-strip {{
+    display: table;
+    width: 100%;
+    table-layout: fixed;
+    margin-top: 24px;
+    border-top: 2px solid #0f172a;
+    padding-top: 11px;
+    border-spacing: 0;
+  }}
+  .kpi-cell {{
+    display: table-cell;
+    width: 25%;
+    vertical-align: top;
+    padding: 0 10px 0 0;
+  }}
+  .kpi-cell + .kpi-cell {{ border-left: 1px solid #e2e8f0; padding-left: 10px; }}
+  .kpi-k {{
+    font-family: DejaVu Sans Mono, monospace;
+    font-size: 6.3pt;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: #64748b;
+  }}
+  .kpi-v {{
+    font-family: DejaVu Sans Mono, monospace;
+    font-size: 12.5pt;
+    font-weight: 700;
+    color: #0f172a;
+    margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+  }}
+  .kpi-sub {{ font-size: 6.8pt; color: #64748b; margin-top: 1px; }}
 
   /* === PAGE 2+ APPENDIX === */
   .appendix-start {{ page-break-before: always; }}
   .run-bar {{
+    position: running(runbar);
     background-color: #090a0d;
     background-image:
       linear-gradient(rgba(255,255,255,0.05) 1px, transparent 1px),
       linear-gradient(90deg, rgba(255,255,255,0.05) 1px, transparent 1px);
     background-size: 10mm 10mm;
     color: #f8fafc;
-    padding: 9px 13px;
-    border-radius: 6px;
+    padding: 7px 12px;
+    border-radius: 0 6px 6px 0;
     border-left: 4px solid #dc2626;
     display: table;
     width: 100%;
-    margin-bottom: 14px;
   }}
   .run-left {{ display: table-cell; vertical-align: middle; }}
-  .run-logo {{ width: 20px; height: 20px; background: #fff; border-radius: 4px; padding: 1.5px; vertical-align: middle; margin-right: 8px; }}
-  .run-title {{ font-family: DejaVu Sans Mono, monospace; font-size: 8.6pt; font-weight: 700; vertical-align: middle; white-space: nowrap; }}
+  .run-logo {{ width: 18px; height: 18px; background: #fff; border-radius: 4px; padding: 1.5px; vertical-align: middle; margin-right: 8px; }}
+  .run-title {{ font-family: DejaVu Sans Mono, monospace; font-size: 8.4pt; font-weight: 700; vertical-align: middle; white-space: nowrap; }}
   .run-meta {{ display: table-cell; text-align: right; vertical-align: middle; font-size: 7pt; color: #94a3b8; white-space: nowrap; }}
 
   h2 {{
@@ -1369,43 +1704,52 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
   }}
   h2 span.sec-num {{ color: #dc2626; margin-right: 4px; }}
   table {{ width: 100%; border-collapse: collapse; font-size: 7.5pt; margin-top: 4px; table-layout: fixed; }}
+  thead {{ display: table-header-group; }}
+  tr {{ break-inside: avoid; page-break-inside: avoid; }}
   th {{ background: #0f172a; color: #f8fafc; text-align: left; padding: 5px 6px; font-size: 6.7pt; text-transform: uppercase; letter-spacing: 0.35px; }}
-  td {{ padding: 4.5px 6px; border-bottom: 1px solid #e2e8f0; vertical-align: top; word-break: break-word; }}
+  td {{ padding: 4.5px 6px; border-bottom: 1px solid #e2e8f0; vertical-align: top; word-break: break-word; overflow-wrap: anywhere; }}
+  td code {{ word-break: break-all; overflow-wrap: anywhere; }}
+  td.num-r {{ text-align: right; font-family: DejaVu Sans Mono, monospace; font-size: 6.9pt; font-variant-numeric: tabular-nums; white-space: nowrap; }}
   tbody tr:nth-child(even) td {{ background: #fafafa; }}
   td.num {{ color: #dc2626; font-weight: 700; font-size: 7.1pt; }}
   .stage-pill {{ display: inline-block; background: #fee2e2; color: #991b1b; font-size: 6.4pt; font-weight: 700; padding: 1.5px 6px; border-radius: 4px; }}
+  .mitre-pill {{ display: inline-block; white-space: nowrap; font-family: DejaVu Sans Mono, monospace; font-size: 6.1pt; font-weight: 700; color: #0f172a; background: #f1f5f9; border: 1px solid #e2e8f0; padding: 1px 4px; border-radius: 3px; margin: 1px 2px 1px 0; }}
+  .cat-lbl {{ font-size: 6.8pt; font-weight: 700; color: #334155; }}
   code {{ font-family: DejaVu Sans Mono, monospace; font-size: 7pt; background: #f1f5f9; padding: 1px 4px; border-radius: 3px; color: #0f172a; }}
   .card {{ border: 1px solid #e2e8f0; border-left: 3.5px solid #dc2626; border-radius: 4px; margin-bottom: 8px; overflow: hidden; break-inside: avoid; }}
   .card-h {{ background: #f8fafc; padding: 5px 9px; font-size: 7.6pt; display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid #e2e8f0; }}
   .card-t {{ font-weight: 700; color: #0f172a; }}
   .card-m {{ color: #64748b; }}
   pre {{ margin: 0; padding: 8px 10px; font-family: DejaVu Sans Mono, monospace; font-size: 6.7pt; background: #090a0d; color: #e2e8f0; white-space: pre-wrap; word-break: break-word; line-height: 1.42; }}
-  .ent-wrap {{ display: flex; align-items: center; gap: 5px; }}
-  .ent-num {{ font-family: DejaVu Sans Mono, monospace; font-size: 6.8pt; min-width: 24px; }}
-  .ent-track {{ display: inline-block; width: 34px; height: 5px; background: #e2e8f0; border-radius: 3px; overflow: hidden; }}
+  .ent-wrap {{ display: flex; align-items: center; gap: 8px; }}
+  .ent-num {{ font-family: DejaVu Sans Mono, monospace; font-size: 6.8pt; min-width: 24px; font-variant-numeric: tabular-nums; }}
+  .ent-track {{ display: inline-block; width: 84px; height: 5px; background: #e2e8f0; border-radius: 3px; overflow: hidden; }}
   .ent-fill {{ display: block; height: 5px; border-radius: 3px; }}
-  .ioc-list {{ list-style: none; padding: 0; margin: 4px 0 0 0; }}
+  .ioc-list {{ list-style: none; padding: 0; margin: 9px 0 0 0; }}
   .ioc-list li {{ display: flex; align-items: center; gap: 6px; margin-bottom: 4px; break-inside: avoid; }}
   .tag {{ display: inline-block; font-family: DejaVu Sans Mono, monospace; font-size: 6.3pt; font-weight: 700; padding: 2px 6px; border-radius: 4px; text-transform: uppercase; }}
   .tag-url {{ background: #fee2e2; color: #991b1b; }}
   .tag-ip {{ background: #0f172a; color: #f8fafc; }}
-  .coc {{ background: #fdf2f2; border: 1px solid #fecaca; border-left: 4px solid #dc2626; border-radius: 4px; padding: 10px 12px; font-size: 7.5pt; break-inside: avoid; }}
-  .coc-row {{ margin-bottom: 4px; word-break: break-all; }}
-  .coc-k {{ color: #7f1d1d; font-size: 6.6pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; display: inline-block; min-width: 112px; }}
+  .coc {{ background: #fdf2f2; border: 1px solid #fecaca; border-left: 4px solid #dc2626; border-radius: 0 4px 4px 0; padding: 8px 12px; font-size: 7.5pt; break-inside: avoid; }}
+  table.coc-tbl {{ width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 7.3pt; margin: 0; }}
+  table.coc-tbl td {{ border: none; padding: 3px 0; background: transparent !important; vertical-align: top; }}
+  table.coc-tbl td.coc-k {{ width: 23%; color: #7f1d1d; font-size: 6.6pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; padding-right: 8px; }}
+  .coc-v {{ font-family: DejaVu Sans Mono, monospace; font-size: 7pt; color: #0f172a; word-break: break-all; overflow-wrap: anywhere; }}
+  .coc-note {{ color: #7f1d1d; font-size: 7pt; margin-top: 5px; padding-top: 5px; border-top: 1px solid #fecaca; }}
   .dag-box {{ margin: 6px 0 14px 0; break-inside: avoid; }}
   .conf-pill-cover {{
     display: inline-block;
-    margin-top: 5px;
-    margin-left: 6px;
-    padding: 3px 9px;
+    margin-top: 4px;
+    padding: 4px 10px;
     border-radius: 999px;
     font-family: DejaVu Sans Mono, monospace;
-    font-size: 6.6pt;
+    font-size: 6.7pt;
     font-weight: 700;
-    letter-spacing: 0.35px;
+    letter-spacing: 0.45px;
     line-height: 1.1;
     text-transform: uppercase;
     vertical-align: middle;
+    white-space: nowrap;
   }}
   .conf-card {{
     border: 1px solid #cbd5e1;
@@ -1458,7 +1802,7 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
   .conf-k {{
     display: block;
     font-family: DejaVu Sans Mono, monospace;
-    font-size: 6pt;
+    font-size: 6.4pt;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.45px;
@@ -1474,6 +1818,11 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
   table.conf-tbl {{
     margin-top: 8px;
     font-size: 7.2pt;
+  }}
+  .conf-card table.conf-tbl th {{
+    background: rgba(15, 23, 42, 0.08);
+    color: #0f172a;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.16);
   }}
   table.conf-tbl code {{ word-break: break-all; }}
   .guard-pill {{
@@ -1499,7 +1848,7 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
   .src-decoded {{ background: #d1fae5; color: #065f46; }}
   .src-import {{ background: #e2e8f0; color: #334155; }}
   .src-static {{ background: #fef3c7; color: #92400e; }}
-  .src-sub {{ font-family: DejaVu Sans Mono, monospace; font-size: 5.6pt; color: #64748b; margin-top: 1px; word-break: break-all; }}
+  .src-sub {{ font-family: DejaVu Sans Mono, monospace; font-size: 5.6pt; color: #64748b; margin-top: 1px; word-break: break-all; line-height: 1.35; }}
   .conf-steps-h {{
     margin-top: 10px;
     padding-top: 7px;
@@ -1519,7 +1868,17 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
     color: #334155;
   }}
   .conf-steps li {{ margin-bottom: 2px; }}
-  .yara-wrap {{ background: #090a0d; color: #e2e8f0; border-left: 4px solid #dc2626; border-radius: 5px; padding: 10px 12px; font-family: DejaVu Sans Mono, monospace; font-size: 6.8pt; white-space: pre-wrap; word-break: break-word; break-inside: avoid; }}
+  .yara-card {{ background: #090a0d; color: #e2e8f0; border-left: 4px solid #dc2626; border-radius: 0 5px 5px 0; overflow: hidden; break-inside: avoid; }}
+  .yara-head {{ display: table; width: 100%; background: #14171f; padding: 5px 10px; border-bottom: 1px solid #1f2937; }}
+  .yara-head-l {{ display: table-cell; font-family: DejaVu Sans Mono, monospace; font-size: 6.6pt; font-weight: 700; color: #f8fafc; letter-spacing: 0.3px; }}
+  .yara-head-r {{ display: table-cell; text-align: right; font-family: DejaVu Sans Mono, monospace; font-size: 6.4pt; font-weight: 700; color: #f59e0b; letter-spacing: 0.4px; }}
+  .yara-pre {{ margin: 0; padding: 9px 12px 10px 12px; font-family: DejaVu Sans Mono, monospace; font-size: 6.8pt; color: #e2e8f0; white-space: pre-wrap; word-break: break-word; line-height: 1.46; tab-size: 4; }}
+  .yk-kw {{ color: #f87171; font-weight: 700; }}
+  .yk-str {{ color: #fbbf24; }}
+  .yk-cmt {{ color: #94a3b8; }}
+  .yk-hex {{ color: #7dd3fc; }}
+  .yk-num {{ color: #c4b5fd; }}
+  .yk-var {{ color: #e2e8f0; }}
 </style>
 </head>
 <body>
@@ -1541,11 +1900,15 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
 
   <div class="cover-body">
     <div class="meta-float">
-      <div class="meta-float-row"><strong>Case ID:</strong> {_h(coc['case_id'])}</div>
-      <div class="meta-float-row"><strong>Sample:</strong> {_h(short_name)}</div>
-      <div class="meta-float-row"><strong>Date (UTC):</strong> {_h(coc['report_generated_at_utc'])}</div>
-      <span class="risk-pill">{_h(verdict_short)} &middot; {score}/100</span>
-      <span class="conf-pill-cover" style="background:{conf['bg']};border:1px solid {conf['border']};color:{conf['ink']};">{_h(conf['short_label'])}</span>
+      <div class="meta-float-l">
+        <div class="meta-float-row"><strong>Case ID:</strong> {_h(coc['case_id'])}</div>
+        <div class="meta-float-row"><strong>Sample:</strong> {_h(short_name)}</div>
+        <div class="meta-float-row"><strong>Date (UTC):</strong> {_h(coc['report_generated_at_utc'])}</div>
+      </div>
+      <div class="meta-float-r">
+        <span class="risk-pill">{_h(verdict_short)} &middot; {score}/100</span><br>
+        <span class="conf-pill-cover" style="background:{conf['bg']};border:1px solid {conf['border']};color:{conf['ink']};">{_h(conf['short_label'])}</span>
+      </div>
     </div>
 
     <div class="cols">
@@ -1573,7 +1936,7 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
 
         <div class="sec-h sec-h-gap">Behavioral Analysis</div>
         <div class="icon-row">
-          <div class="icon-cell"><span class="icon-badge">{icon_shield}</span></div>
+          <div class="icon-cell"><span class="icon-badge">{icon_chip}</span></div>
           <div class="icon-copy">{_h(analysis_1)}</div>
         </div>
         <div class="icon-row">
@@ -1589,44 +1952,34 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
         </div>
       </div>
     </div>
+
+    <div class="kpi-strip">
+      <div class="kpi-cell">
+        <div class="kpi-k">Overall Entropy</div>
+        <div class="kpi-v">{overall_ent:.2f}</div>
+        <div class="kpi-sub">{_h(size_kb)} &middot; {_h(rec.get('file_kind') or 'unknown')}</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-k">Unpacked &amp; Decoded</div>
+        <div class="kpi-v">{n_unpacked} / {n_layers}</div>
+        <div class="kpi-sub">unpacked stage(s) / decoded layer(s)</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-k">Network IOCs</div>
+        <div class="kpi-v">{n_ips} IP &middot; {n_urls} URL</div>
+        <div class="kpi-sub">all defanged in Appendix</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-k">Capabilities &amp; TTPs</div>
+        <div class="kpi-v">{n_caps} / {n_mitre}</div>
+        <div class="kpi-sub">capabilities / distinct ATT&amp;CK IDs</div>
+      </div>
+    </div>
   </div>
 
   <!-- ================= PAGE 2+: TECHNICAL APPENDIX ================= -->
   <div class="appendix-start">
-    <div class="run-bar">
-      <div class="run-left">
-        {logo_sm}
-        <span class="run-title">Technical Evidence Appendix</span>
-      </div>
-      <span class="run-meta">Case {_h(coc['case_id'])} &middot; {score}/100 ({_h(verdict_short)})</span>
-    </div>
-
-    {"<h2><span class='sec-num'>00.</span> Behavioral Flow Graph (DAG)</h2><div class='dag-box'>" + dag_svg + "</div>" if dag_svg else ""}
-
-    <h2><span class="sec-num">01.</span> Static Confidence &amp; Analysis Limits</h2>
-    {conf_card_html}
-
-    {"<h2><span class='sec-num'>02.</span> Execution &amp; Behavioral Flow</h2><table><thead><tr><th style='width:5%'>#</th><th style='width:18%'>Stage</th><th style='width:24%'>Node</th><th style='width:37%'>Detail</th><th style='width:16%'>MITRE</th></tr></thead><tbody>" + flow_rows + "</tbody></table>" if flow_rows else ""}
-
-    {"<h2><span class='sec-num'>03.</span> Deobfuscated / Decoded Layers</h2>" + dec_html if dec_html else ""}
-
-    <h2><span class="sec-num">04.</span> Chain of Custody</h2>
-    <div class="coc">
-      <div class="coc-row"><span class="coc-k">Case ID</span><code>{_h(coc['case_id'])}</code></div>
-      <div class="coc-row"><span class="coc-k">Artifact SHA-256</span><code>{_h(coc['artifact_sha256'])}</code></div>
-      <div class="coc-row"><span class="coc-k">Evidence Digest</span><code>{_h(coc['evidence_digest_sha256'])}</code></div>
-      <div class="coc-row"><span class="coc-k">Collected (UTC)</span>{_h(coc['collected_at_utc'])}</div>
-      <div class="coc-row"><span class="coc-k">Generated (UTC)</span>{_h(coc['report_generated_at_utc'])}</div>
-      <div class="coc-row" style="color:#7f1d1d;margin-top:4px;">{_h(coc['integrity_note'])}</div>
-    </div>
-
-    {"<h2><span class='sec-num'>05.</span> Binary Sections &amp; Entropy</h2><table><thead><tr><th style='width:15%'>Name</th><th style='width:11%'>Offset</th><th style='width:9%'>Size</th><th style='width:14%'>Entropy</th><th style='width:8%'>Flags</th><th style='width:43%'>Notes</th></tr></thead><tbody>" + sec_rows_html + "</tbody></table>" if sec_rows_html else ""}
-
-    {"<h2><span class='sec-num'>06.</span> Capabilities &amp; MITRE ATT&amp;CK</h2><table><thead><tr><th style='width:22%'>Indicator</th><th style='width:34%'>Capability</th><th style='width:18%'>Source</th><th style='width:12%'>Category</th><th style='width:14%'>MITRE</th></tr></thead><tbody>" + cap_rows + "</tbody></table>" if cap_rows else ""}
-
-    {"<h2><span class='sec-num'>07.</span> Extracted Network IOCs (Defanged)</h2><ul class='ioc-list'>" + ioc_items + "</ul>" if ioc_items else ""}
-
-    {"<h2><span class='sec-num'>08.</span> Auto-Generated YARA Draft</h2><div class='yara-wrap'>" + yara_block + "</div>" if yara_block else ""}
+    {appendix_body_html}
   </div>
 </body>
 </html>"""

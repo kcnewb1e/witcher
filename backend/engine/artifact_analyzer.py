@@ -427,9 +427,9 @@ def _merge_child_flow_into_parent(
                     )
                 ],
                 ai_rationale=(
-                    f"Dependency library dikenal ({lib_name}) tersemat di dalam artefak; bukan stage-2 malware."
+                    f"Known dependency library ({lib_name}) embedded in the artifact; not stage-2 malware."
                     if is_lib
-                    else f"Payload berhasil dibuka lewat {child_meta.method} ({child_meta.entropy_before} -> {child_meta.entropy_after}) dan dianalisis ulang secara rekursif."
+                    else f"Payload unpacked via {child_meta.method} ({child_meta.entropy_before} -> {child_meta.entropy_after}) and recursively analyzed."
                 ),
                 metadata={
                     "re_filter": "libs" if is_lib else "decode",
@@ -556,10 +556,10 @@ def _merge_child_flow_into_parent(
                 "category": "unpack",
             })
         parent.verdict = _score_to_verdict(parent.risk_score)
-        parent.what_is_it = f"{parent.what_is_it} -> Berhasil di-unpack ({child_meta.method}) mengungkap {child.file_kind} ({child.risk_score}/100)."
+        parent.what_is_it = f"{parent.what_is_it} -> Unpacked ({child_meta.method}) revealing {child.file_kind} ({child.risk_score}/100)."
         parent.what_it_does.append(f"Unpacked L{child_meta.depth} ({child_meta.method}, key={child_meta.key or '-'}): {child.what_is_it}")
     else:
-        parent.what_it_does.append(f"Embedded Library L{child_meta.depth} ({child_meta.method}): teridentifikasi {lib_name} (known-good OSS, bukan malware stage-2).")
+        parent.what_it_does.append(f"Embedded Library L{child_meta.depth} ({child_meta.method}): identified {lib_name} (known-good OSS, not stage-2 malware).")
 
 
 def _score_to_verdict(score: int) -> str:
@@ -1793,7 +1793,7 @@ def _attach_import_sink_nodes(record: ArtifactFlowRecord, sinks: List[Dict[str, 
                     )
                     for s in sk_list[:6]
                 ],
-                ai_rationale=f"Fungsi {caller} secara langsung memanggil API sensitif: {', '.join(apis[:5])}.",
+                ai_rationale=f"Function {caller} directly calls sensitive APIs: {', '.join(apis[:5])}.",
                 metadata={"re_filter": "network" if "network" in cats else "functions", "risk_tier": tier},
             )
         )

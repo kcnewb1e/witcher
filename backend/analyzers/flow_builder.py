@@ -324,7 +324,7 @@ def build_artifact_flow_graph(
         pk_rat = (
             pk_ev_txt
             if pk_blind
-            else "Section berentropi tinggi atau penanda packer terdeteksi; biasanya dipakai untuk menyembunyikan payload asli."
+            else "High-entropy sections or packer markers detected; commonly used to hide the original payload."
         )
         add_node(
             GraphNode(
@@ -364,7 +364,7 @@ def build_artifact_flow_graph(
                 badges=["DECODED", "T1027"],
                 ttp=TTPMapping(mitre=["T1027"]),
                 evidence=[EvidenceRef(source=f"{filename} ({layer.source_ref or 'layer'})", sha256=sha256, snippet=layer.output[:260], raw_line=layer.output)],
-                ai_rationale=f"Layer obfuscation '{layer.layer}' berhasil dibuka secara statis tanpa eksekusi.",
+                ai_rationale=f"Layer obfuscation '{layer.layer}' was statically decoded without executing the sample.",
                 metadata={"re_filter": "decode", "is_packed_node": True, "risk_tier": "high"},
             )
         )
@@ -389,7 +389,7 @@ def build_artifact_flow_graph(
                 badges=["XOR", "T1140"],
                 ttp=TTPMapping(mitre=["T1140"]),
                 evidence=[EvidenceRef(source=f"{filename}@{xhit.get('offset', '0x0')}", sha256=sha256, snippet=xhit.get("recovered", ""))],
-                ai_rationale=f"String terenkripsi XOR 1-byte ({xhit.get('xor_key')}) ditemukan dan berhasil didekripsi secara statis.",
+                ai_rationale=f"XOR 1-byte encrypted string ({xhit.get('xor_key')}) detected and statically decrypted.",
                 metadata={"re_filter": "decode", "is_packed_node": True, "risk_tier": "high"},
             )
         )
@@ -413,7 +413,7 @@ def build_artifact_flow_graph(
                 badges=["CARVED", carve.offset_hex],
                 ttp=TTPMapping(),
                 evidence=[EvidenceRef(source=f"{filename}@{carve.offset_hex}", sha256=sha256, snippet=f"{carve.description}: {carve.sample_ascii}")],
-                ai_rationale=f"Terdapat signature {carve.magic_type} tersemat di dalam file pada offset {carve.offset_hex}.",
+                ai_rationale=f"Embedded {carve.magic_type} signature found inside the file at offset {carve.offset_hex}.",
                 metadata={"re_filter": "libs", "is_packed_node": True, "risk_tier": "medium"},
             )
         )
@@ -496,7 +496,7 @@ def build_artifact_flow_graph(
                         raw_line=f.disasm_preview or "",
                     )
                 ],
-                ai_rationale=f"Fungsi statis {lbl} teridentifikasi pada {f.offset or 'source'}.",
+                ai_rationale=f"Static function {lbl} identified at {f.offset or 'source'}.",
                 metadata={"re_filter": "functions", "risk_tier": "low"},
             )
         )
@@ -549,7 +549,7 @@ def build_artifact_flow_graph(
                 badges=[f"{len(exec_caps)} API", *mitres[:2]],
                 ttp=TTPMapping(mitre=mitres),
                 evidence=lines_ev,
-                ai_rationale=f"Kapabilitas eksekusi terdeteksi: {', '.join(c.indicator for c in exec_caps[:5]) or 'inline syscalls'}.",
+                ai_rationale=f"Execution capability inferred: {', '.join(c.indicator for c in exec_caps[:5]) or 'inline syscalls'}.",
                 metadata={"re_filter": "functions", "risk_tier": "high" if has_inj else "medium"},
             )
         )
@@ -676,7 +676,7 @@ def build_artifact_flow_graph(
                 badges=[f"{len(suspicious_paths)} PATHS", "T1005"],
                 ttp=TTPMapping(mitre=["T1005"]),
                 evidence=[EvidenceRef(source=filename, sha256=sha256, snippet="; ".join(suspicious_paths[:6]))],
-                ai_rationale=f"Referensi path sensitif OS/persistence ditemukan: {', '.join(suspicious_paths[:4])}.",
+                ai_rationale=f"OS/persistence sensitive path references found: {', '.join(suspicious_paths[:4])}.",
                 metadata={"re_filter": "files", "risk_tier": "high"},
             )
         )
@@ -744,7 +744,7 @@ def build_artifact_flow_graph(
                     )
                     for f in ks_findings[:6]
                 ],
-                ai_rationale=str(ks_findings[0].get("summary") or "Potensi mekanisme kill-switch / execution guard terdeteksi."),
+                ai_rationale=str(ks_findings[0].get("summary") or "Potential kill-switch / execution guard mechanism detected."),
                 metadata={"re_filter": "high", "risk_tier": "high"},
             )
         )

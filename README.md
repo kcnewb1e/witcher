@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Python-3.11-38bdf8?style=for-the-badge&logo=python&logoColor=white&labelColor=0b0f17" alt="Python 3.11" />
   <img src="https://img.shields.io/badge/React-18-38bdf8?style=for-the-badge&logo=react&logoColor=white&labelColor=0b0f17" alt="React 18" />
   <img src="https://img.shields.io/badge/Docker-Ready-10b981?style=for-the-badge&logo=docker&logoColor=white&labelColor=0b0f17" alt="Docker Ready" />
-  <img src="https://img.shields.io/badge/Tests-157_Passed-10b981?style=for-the-badge&labelColor=0b0f17" alt="Tests 157 Passed" />
+  <img src="https://img.shields.io/badge/Tests-159_Passed-10b981?style=for-the-badge&labelColor=0b0f17" alt="Tests 159 Passed" />
   <img src="https://img.shields.io/badge/Exports-YARA_|_Sigma_|_Suricata_|_STIX-f59e0b?style=for-the-badge&labelColor=0b0f17" alt="Exports YARA Sigma Suricata STIX" />
   <img src="https://img.shields.io/badge/Execution-Zero_Run-ef4444?style=for-the-badge&labelColor=0b0f17" alt="Zero Execution" />
 </p>

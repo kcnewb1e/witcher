@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from backend.artifact_report import (
     _build_static_confidence_profile,
+    _clean_prose_text,
+    _defang_ip_ports,
     _defang_text,
+    _format_cap_source,
+    _highlight_yara,
+    _short_word_truncate,
     generate_artifact_html,
     generate_artifact_markdown,
     generate_artifact_pdf,
@@ -137,3 +142,81 @@ def test_markdown_html_pdf_include_confidence_and_defang():
 
     pdf = generate_artifact_pdf(rec)
     assert pdf.startswith(b"%PDF-") and len(pdf) > 5000
+
+
+def test_report_prose_and_defang_helpers():
+    assert _defang_ip_ports("sockaddr_in(72.59.145.240:60233)") == "sockaddr_in(72[.]59[.]145[.]240:60233)"
+    cleaned = _clean_prose_text(
+        "PE EXE (Executable) (420fb1ac9e607d1f3621794177564fe8ce3cecb32bdec341c34420644e33563f.exe) -> "
+        "Berhasil di-unpack (xor_1byte:rsrc) mengungkap PE EXE (Executable) (50/100)."
+    )
+    assert "Berhasil" not in cleaned and "mengungkap" not in cleaned
+    assert "Unpacked (xor_1byte:rsrc) revealing" in cleaned
+    assert "420fb1ac...4e33563f.exe" in cleaned
+    assert "\u2192" in cleaned
+
+    short = _short_word_truncate("Direct PEB traversal for stealth module resolution", 20)
+    assert short.endswith("...")
+    assert short == "Direct PEB..."  # truncated at a word boundary, not mid-word
+
+    src = _format_cap_source("decoded:L1/xor_1byte (import:KERNEL32.dll!GetProcAddress)")
+    assert "src-decoded" in src and "DECODED" in src
+    assert "KERNEL32.dll!GetProcAddress" in src
+
+    yara = _highlight_yara('import "pe"\nrule x { strings: $a = "hi" condition: $a }')
+    assert "yk-kw" in yara and "yk-str" in yara
+
+
+def test_report_typography_and_section_numbering_regressions():
+    rec = _base_rec(
+        risk_score=90,
+        verdict="MALICIOUS / HIGH RISK",
+        what_is_it=(
+            "PE EXE (Executable) (sample.exe) classified as MALICIOUS / HIGH RISK (90/100): "
+            "external endpoints (1 IP). -> Berhasil di-unpack (xor_1byte) mengungkap PE EXE (Executable) (50/100)."
+        ),
+        what_it_does=["Direct PEB traversal for stealth module resolution with extra padding text here."],
+        embedded_ips=["72.59.145.240:60233"],
+        sections=[{"name": "6EqFgDN", "offset": 1024, "size": 2540032, "entropy": 6.507, "flags": ["R", "X"], "note": ""}],
+        capabilities=[
+            {
+                "indicator": "KERNEL32.dll!GetProcAddress",
+                "capability": "Dynamic API resolution (stealth imports)",
+                "mitre": "T1027.007",
+                "category": "evasion",
+                "source_ref": "decoded:L1/xor_1byte (import:KERNEL32.dll!GetProcAddress)",
+            }
+        ],
+        flow_graph={
+            "nodes": [
+                {
+                    "id": "art:entry",
+                    "stage": "Initial Access",
+                    "label": "PE EntryPoint",
+                    "subtitle": "PE EXE (Executable) @ 0x140223200",
+                    "node_type": "FileArtifact",
+                    "risk_score": 90,
+                    "is_choke_point": True,
+                }
+            ],
+            "edges": [],
+        },
+        yara_draft='rule witcher_test {\n strings:\n  $hx1 = { 02 00 EB } // sockaddr_in 72.59.145.240:60233\n condition:\n  $hx1\n}',
+    )
+    html = generate_artifact_html(rec)
+
+    # Legacy Indonesian prose must be normalized, never leaked
+    assert "Berhasil" not in html and "mengungkap" not in html
+    # Every rendered IOC (including IPv4:port) is defanged
+    assert "72.59.145.240" not in html
+    assert "72[.]59[.]145[.]240:60233" in html
+    # Section numbers are contiguous even when decoded_layers is empty
+    for num in ("01.", "02.", "03.", "04.", "05."):
+        assert f"sec-num'>{num}" in html or f"sec-num\">{num}" in html
+    # YARA uses the syntax-highlighted card and marks it as a draft
+    assert "yara-card" in html and "VALIDATE BEFORE DEPLOYMENT" in html
+    # Empty Notes column is omitted and sizes are human-readable
+    assert "<th style='width:24%'>Notes</th>" not in html
+    assert "2.4 MB" in html
+    # KPI strip and running header/footer contract
+    assert "kpi-strip" in html and "running(runbar)" in html and "TLP:AMBER" in html

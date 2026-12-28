@@ -111,11 +111,11 @@ def _kill_container(container_name: str) -> None:
 def check_vmp_wine_availability(image: str = DEFAULT_WINE_IMAGE) -> Dict[str, Any]:
     docker_bin = shutil.which("docker")
     if not docker_bin:
-        return {"available": False, "mode": "none", "reason": "Docker CLI tidak ditemukan.", "setup_hint": ""}
+        return {"available": False, "mode": "none", "reason": "Docker CLI not found.", "setup_hint": ""}
     try:
         info = subprocess.run([docker_bin, "info", "--format", "{{.ServerVersion}}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
         if info.returncode != 0:
-            return {"available": False, "mode": "docker_stopped", "reason": "Docker daemon belum aktif.", "setup_hint": "Jalankan Docker Desktop."}
+            return {"available": False, "mode": "docker_stopped", "reason": "Docker daemon is not running.", "setup_hint": "Start Docker Desktop."}
         ins = subprocess.run([docker_bin, "image", "inspect", image], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
         if ins.returncode != 0:
             return {

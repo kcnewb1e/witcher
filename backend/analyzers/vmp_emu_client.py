@@ -115,8 +115,8 @@ def check_vmp_emu_availability(image: str = DEFAULT_IMAGE) -> Dict[str, Any]:
         return {
             "available": False,
             "mode": "none",
-            "reason": "Docker CLI tidak ditemukan di host.",
-            "setup_hint": "Instal Docker Desktop lalu jalankan: docker build -t witcher-vmp-emu:latest sidecars/vmp_emu",
+            "reason": "Docker CLI not found on host.",
+            "setup_hint": "Install Docker Desktop then run: docker build -t witcher-vmp-emu:latest sidecars/vmp_emu",
         }
     try:
         info = subprocess.run(
