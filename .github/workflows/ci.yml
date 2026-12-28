@@ -1,0 +1,99 @@
+name: Witcher CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt
+
+      - name: Run pytest
+        env:
+          PYTHONPATH: .
+        run: pytest backend/tests -q
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+
+  docker-sandbox-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check if Docker or sandbox files changed
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
+          else
+            CHANGED="$(git diff --name-only "$BASE" HEAD 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
+          fi
+          if echo "$CHANGED" | grep -qE '^(sandbox/|backend/Dockerfile$|docker-compose\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate compose config
+        if: steps.changes.outputs.run == 'true'
+        run: docker compose config --quiet
+
+      - name: Build hardened re-sandbox and witcher-api
+        if: steps.changes.outputs.run == 'true'
+        run: docker compose build re-sandbox witcher-api
+
+      - name: Smoke-test re-sandbox /health under hardened limits
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          CID=$(docker run -d --rm --name witcher-re-ci \
+            --read-only \
+            --memory=1g \
+            --pids-limit=128 \
+            --tmpfs /tmp:noexec,nosuid,size=256m \
+            --security-opt no-new-privileges:true \
+            --network none \
+            witcher-re-sandbox)
+          trap "docker rm -f $CID >/dev/null 2>&1 || true" EXIT
+          sleep 2
+          docker exec "$CID" python3 -c '
+          import json, urllib.request
+          h = json.loads(urllib.request.urlopen("http://127.0.0.1:9090/health", timeout=10).read().decode())
+          print(h)
+          assert h["status"] == "ok"
+          assert all(h["tools"].values()), f"missing tool: {h}"
+          '

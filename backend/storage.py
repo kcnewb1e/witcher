@@ -510,8 +510,44 @@ class WitcherStore:
         except Exception:
             return None
 
+    def _remove_unreferenced_cas_blob(self, digest: str) -> bool:
+        """Delete a CAS blob only when no artifact_cases row and no .bin.sha256 pointer references it."""
+        clean = "".join(ch for ch in (digest or "").lower() if ch in "0123456789abcdef")
+        if len(clean) != 64:
+            return False
+        with self._connect() as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM artifact_cases WHERE lower(sha256) = ?", (clean,)).fetchone()[0]
+        if cnt > 0:
+            return False
+        blob_dir = self.db_path.parent / "artifact_blobs"
+        if blob_dir.exists():
+            for ptr in blob_dir.glob("*.bin.sha256"):
+                try:
+                    if ptr.read_text(encoding="utf-8").strip().lower() == clean:
+                        return False
+                except OSError:
+                    continue
+        cas_path = blob_dir / "sha256" / clean[:2] / f"{clean}.bin"
+        if cas_path.exists():
+            try:
+                os.chmod(cas_path, 0o600)
+                cas_path.unlink()
+                return True
+            except OSError as exc:
+                logger.warning("Failed deleting CAS blob %s: %s", cas_path, exc)
+        return False
+
     def delete_artifact_case(self, case_id: str) -> bool:
         blob_path = self.artifact_blob_path(case_id)
+        ptr_path = blob_path.with_suffix(".bin.sha256")
+        cas_digest = ""
+        if ptr_path.exists():
+            try:
+                cas_digest = ptr_path.read_text(encoding="utf-8").strip().lower()
+                os.chmod(ptr_path, 0o600)
+                ptr_path.unlink()
+            except OSError as exc:
+                logger.warning("Failed deleting CAS pointer %s: %s", ptr_path, exc)
         if blob_path.exists():
             try:
                 os.chmod(blob_path, 0o600)
@@ -537,18 +573,46 @@ class WitcherStore:
                     except OSError as exc:
                         logger.warning("Failed deleting child blob %s: %s", child_file, exc)
         with self._connect() as conn:
+            if not cas_digest:
+                row = conn.execute("SELECT sha256 FROM artifact_cases WHERE case_id = ?", (case_id,)).fetchone()
+                if row and row[0]:
+                    cas_digest = str(row[0]).strip().lower()
             cur = conn.execute("DELETE FROM artifact_cases WHERE case_id = ?", (case_id,))
-            return cur.rowcount > 0 or removed > 0
+            deleted_row = cur.rowcount > 0
+        cas_removed = self._remove_unreferenced_cas_blob(cas_digest) if cas_digest else False
+        if deleted_row or removed > 0 or cas_removed:
+            self.append_audit_log(
+                case_id,
+                "system",
+                "delete_artifact_case",
+                {"case_id": case_id, "sha256": cas_digest, "child_blobs_removed": removed, "cas_removed": cas_removed},
+            )
+        return deleted_row or removed > 0 or cas_removed
 
     def cleanup_orphan_artifact_blobs(self) -> int:
-        """Delete carved/emu child blobs whose parent case_id no longer exists in artifact_cases."""
+        """Delete orphan child blobs, .bin.sha256 pointers, and unreferenced CAS blobs."""
         blob_dir = self.db_path.parent / "artifact_blobs"
         if not blob_dir.exists():
             return 0
         with self._connect() as conn:
-            rows = conn.execute("SELECT case_id FROM artifact_cases").fetchall()
+            rows = conn.execute("SELECT case_id, sha256 FROM artifact_cases").fetchall()
         live_cases = {str(r[0]) for r in rows if r and r[0]}
+        live_shas = {str(r[1]).strip().lower() for r in rows if r and r[1]}
         removed = 0
+        for ptr in blob_dir.glob("*.bin.sha256"):
+            cid = ptr.name[: -len(".bin.sha256")]
+            if cid not in live_cases:
+                try:
+                    os.chmod(ptr, 0o600)
+                    ptr.unlink()
+                    removed += 1
+                except OSError as exc:
+                    logger.warning("Failed removing orphan pointer %s: %s", ptr, exc)
+            else:
+                try:
+                    live_shas.add(ptr.read_text(encoding="utf-8").strip().lower())
+                except OSError:
+                    continue
         for f in blob_dir.glob("*.bin"):
             stem = f.stem
             # Child patterns: ART-XXXX_<child>.bin or ART-XXXX-<child>.bin (not the primary ART-XXXX.bin itself)
@@ -567,6 +631,16 @@ class WitcherStore:
                 removed += 1
             except OSError as exc:
                 logger.warning("Failed removing orphan blob %s: %s", f, exc)
+        cas_root = blob_dir / "sha256"
+        if cas_root.exists():
+            for cf in cas_root.rglob("*.bin"):
+                if cf.stem.lower() not in live_shas:
+                    try:
+                        os.chmod(cf, 0o600)
+                        cf.unlink()
+                        removed += 1
+                    except OSError as exc:
+                        logger.warning("Failed removing orphan CAS blob %s: %s", cf, exc)
         return removed
 
     def child_blob_path(self, case_id: str, child_id: str) -> Path:
