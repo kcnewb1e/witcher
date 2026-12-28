@@ -42,8 +42,14 @@ def _defang_text(text: str) -> str:
         return s
     # Email @ defang FIRST (before TLD defang breaks the domain)
     s = re.sub(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+)\b", r"\1[@]\2", s)
-    # URL scheme defang
+    # URL scheme + full hostname defang (covers all TLDs including .st, .sh, .evil)
     s = re.sub(r"\bhttps?://", lambda m: m.group(0).replace("tt", "xx"), s)
+    s = re.sub(
+        r"\b((?:hxxps?|wxxss?)://)([^/\s:?#]+)",
+        lambda m: m.group(1) + m.group(2).replace(".", "[.]"),
+        s,
+        flags=re.IGNORECASE,
+    )
     # IPv4 dotted defang
     s = re.sub(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b", r"\1[.]\2[.]\3[.]\4", s)
     # Domain defang (e.g. bit.ly, evil.xyz, evil.com) for known TLDs
@@ -100,6 +106,179 @@ def _compute_chain_of_custody(rec: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _build_static_confidence_profile(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute an honest, deterministic Static Confidence & Analysis Limits summary (100% English)."""
+    packer = rec.get("packer_report") if isinstance(rec.get("packer_report"), dict) else {}
+    blind = rec.get("network_blind_spot") if isinstance(rec.get("network_blind_spot"), dict) else {}
+    ks = rec.get("kill_switch_report") if isinstance(rec.get("kill_switch_report"), dict) else {}
+    dyn = rec.get("dynamic_comparison") if isinstance(rec.get("dynamic_comparison"), dict) else {}
+    has_dyn = bool(dyn)
+
+    protector = str(packer.get("protector") or blind.get("protector") or "").strip()
+    is_packer_blind = bool(packer.get("is_static_blind_spot"))
+    bs_type = str(blind.get("blind_spot_type") or "")
+    bs_resolved = (not blind.get("active")) and bs_type == "resolved_by_unpack"
+    is_blind_active = bool(blind.get("active")) or (is_packer_blind and not bs_resolved)
+    net_api_cnt = int(blind.get("network_api_count") or 0)
+    enc_cnt = int(blind.get("encoded_strings_count") or 0)
+    dec_cnt = int(blind.get("decoded_strings_count") or 0)
+    wiped = [str(s) for s in (packer.get("wiped_sections") or []) if s]
+    dom_sec = str(packer.get("dominant_section") or "")
+    dom_ratio = float(packer.get("dominant_section_ratio") or 0.0)
+    dom_ent = float(packer.get("dominant_entropy") or 0.0)
+    has_urls = bool(rec.get("embedded_urls"))
+    has_ips = bool(rec.get("embedded_ips"))
+    packed_suspect = bool(rec.get("packed_suspect"))
+
+    raw_findings = ks.get("findings") if isinstance(ks.get("findings"), list) else []
+    guards: List[Dict[str, str]] = []
+    for f in raw_findings[:10]:
+        if not isinstance(f, dict):
+            continue
+        guards.append({
+            "kind": str(f.get("kind") or "guard").replace("_", " "),
+            "mitre": str(f.get("mitre") or "-"),
+            "indicator": _defang_text(str(f.get("indicator") or "-"))[:90],
+            "confidence": str(f.get("confidence") or "medium"),
+            "summary": _defang_text(str(f.get("summary") or ""))[:180],
+        })
+    guard_count = int(ks.get("count") or len(guards)) if ks.get("detected") else 0
+
+    if is_blind_active:
+        level = "limited"
+        label = "LIMITED (STATIC BLIND SPOT)"
+        short_label = "Confidence: LIMITED"
+        accent = "#dc2626"
+        bg = "#fdf2f2"
+        border = "#fecaca"
+        ink = "#7f1d1d"
+        if bs_type == "encrypted_packer" or is_packer_blind:
+            detail_parts = [f"Protected by {protector or 'packer/virtualizer'}."]
+            if wiped:
+                detail_parts.append(f"Disk sections wiped: {', '.join(wiped)}.")
+            if dom_sec and dom_ratio > 0:
+                detail_parts.append(f"{dom_ratio * 100:.1f}% of the file resides in {dom_sec} (entropy {dom_ent:.3f}).")
+            detail_parts.append("Static parsing cannot recover concealed runtime C2 indicators or payload logic before unpacking.")
+            reason = " ".join(detail_parts)
+        else:
+            reason = (
+                f"Detected {net_api_cnt} network API reference(s) with zero plaintext URLs or IPs"
+                + (f" ({enc_cnt} unresolved encoded string(s), {dec_cnt} decoded)." if enc_cnt > 0 else ".")
+                + " Hosts may be constructed dynamically at runtime or hidden inside encrypted config blobs."
+            )
+    elif bs_resolved:
+        level = "moderate" if guard_count else ("corroborated" if has_dyn else "static")
+        label = "UNPACKED (VERIFY RUNTIME)" if not has_dyn else "CORROBORATED (TRACE ATTACHED)"
+        short_label = "Confidence: UNPACKED" if not has_dyn else "Confidence: CORROBORATED"
+        accent = "#d97706" if not has_dyn else "#059669"
+        bg = "#fffbeb" if not has_dyn else "#ecfdf5"
+        border = "#fde68a" if not has_dyn else "#a7f3d0"
+        ink = "#92400e" if not has_dyn else "#065f46"
+        reason = (
+            f"Initial static blind spot ({protector or 'packed layer'}) was resolved by static unpacking. "
+            "Runtime behavior and live environment-gated branches remain unverified without dynamic telemetry."
+            if not has_dyn
+            else f"Static blind spot ({protector or 'packed layer'}) was resolved and corroborated with uploaded runtime trace."
+        )
+    elif guard_count > 0:
+        level = "moderate"
+        label = "MODERATE (ENV GUARDS DETECTED)"
+        short_label = "Confidence: MODERATE"
+        accent = "#d97706"
+        bg = "#fffbeb"
+        border = "#fde68a"
+        ink = "#92400e"
+        reason = (
+            f"Detected {guard_count} static environment/execution guard indicator(s). "
+            "Witcher never executes samples or spoofs live environment checks; gated branches may stay hidden statically."
+        )
+    elif packed_suspect and not (has_urls or has_ips):
+        level = "limited"
+        label = "LIMITED (PACKED / ZERO IOC)"
+        short_label = "Confidence: LIMITED"
+        accent = "#dc2626"
+        bg = "#fdf2f2"
+        border = "#fecaca"
+        ink = "#7f1d1d"
+        reason = (
+            "High entropy or packing signals were observed with zero plaintext network IOCs. "
+            "Do not interpret zero extracted IOCs as clean or benign."
+        )
+    elif has_dyn:
+        level = "corroborated"
+        label = "CORROBORATED (TRACE ATTACHED)"
+        short_label = "Confidence: CORROBORATED"
+        accent = "#059669"
+        bg = "#ecfdf5"
+        border = "#a7f3d0"
+        ink = "#065f46"
+        cov = dyn.get("coverage_pct")
+        tname = str(dyn.get("trace_filename") or "runtime trace")
+        reason = (
+            f"Static findings cross-checked against uploaded runtime telemetry ({tname}"
+            + (f", {cov}% static indicator overlap" if cov is not None else "")
+            + ")."
+        )
+    else:
+        level = "static"
+        label = "STATIC-ONLY (NO RUNTIME TRACE)"
+        short_label = "Static-Only"
+        accent = "#334155"
+        bg = "#f8fafc"
+        border = "#cbd5e1"
+        ink = "#1e293b"
+        reason = (
+            "No packer blind spot or environment-guard indicator triggered. "
+            "All findings reflect zero-execution static parsing; runtime execution and network contact are not confirmed."
+        )
+
+    evidence_mode = (
+        f"Static + Runtime Trace ({str(dyn.get('trace_filename') or 'trace')}, {dyn.get('coverage_pct', 0)}% overlap)"
+        if has_dyn
+        else "Static-only (zero execution on host)"
+    )
+    if bs_resolved:
+        blind_status = "Resolved by static unpack"
+    elif is_blind_active:
+        if bs_type == "encrypted_packer" or is_packer_blind:
+            blind_status = "Active (wiped / encrypted)" if wiped else "Active (packed / virtualized)"
+        else:
+            blind_status = f"Active ({net_api_cnt} net APIs, 0 IOCs)"
+    elif packed_suspect and not (has_urls or has_ips):
+        blind_status = "Suspected (packed, zero IOC)"
+    else:
+        blind_status = "None detected"
+
+    next_steps: List[str] = []
+    if is_blind_active or (packed_suspect and not (has_urls or has_ips)):
+        next_steps.append("Run the sample only inside an isolated, network-segmented sandbox VM and capture a post-unpack memory dump.")
+        next_steps.append("Re-upload the unpacked dump to Witcher for full static extraction of strings, imports, and IOCs.")
+        if packer.get("is_commercial_virtualizer"):
+            next_steps.append("For VMProtect-class virtualizers, try the optional air-gapped Wine/Unicorn sidecars (--network none) before full dynamic analysis.")
+    if guard_count > 0:
+        next_steps.append("Review the guard indicators below before assuming sandbox silence means benign behavior.")
+    if not has_dyn and (is_blind_active or guard_count > 0 or packed_suspect):
+        next_steps.append("Upload Zeek TSV, HAR JSON, or plain-text/CSV runtime logs (e.g., Sysmon/Procmon) to Dynamic Trace Comparison to corroborate static predictions.")
+
+    return {
+        "level": level,
+        "label": label,
+        "short_label": short_label,
+        "accent": accent,
+        "bg": bg,
+        "border": border,
+        "ink": ink,
+        "reason": reason,
+        "evidence_mode": evidence_mode,
+        "blind_status": blind_status,
+        "protector": protector or "None detected",
+        "guard_count": guard_count,
+        "guards": guards,
+        "has_dyn": has_dyn,
+        "next_steps": next_steps,
+    }
+
+
 def generate_artifact_markdown(rec: Dict[str, Any]) -> str:
     lines: List[str] = [
         f"# Witcher Artifact Flow Report: {rec.get('filename', 'artifact')}",
@@ -118,6 +297,7 @@ def generate_artifact_markdown(rec: Dict[str, Any]) -> str:
         "",
     ]
     coc = _compute_chain_of_custody(rec)
+    conf = _build_static_confidence_profile(rec)
     lines.extend([
         "## 0. Chain of Custody & Evidence Integrity",
         f"- **Case ID**: `{coc['case_id']}`",
@@ -128,7 +308,27 @@ def generate_artifact_markdown(rec: Dict[str, Any]) -> str:
         f"- **Evidence Digest (SHA-256)**: `{coc['evidence_digest_sha256']}`",
         f"- **Integrity Note**: {coc['integrity_note']}",
         "",
+        "## Static Confidence & Analysis Limits",
+        f"- **Confidence Status**: **{conf['label']}**",
+        f"- **Evidence Mode**: {conf['evidence_mode']}",
+        f"- **Static Blind Spot**: {conf['blind_status']}",
+        f"- **Protector / Packer**: {conf['protector']}",
+        f"- **Environment Guards**: `{conf['guard_count']}`",
+        f"- **Assessment Note**: {conf['reason']}",
     ])
+    if conf["guards"]:
+        lines.extend([
+            "",
+            "| Guard Type | MITRE | Confidence | Indicator |",
+            "|---|---|---|---|",
+        ])
+        for g in conf["guards"]:
+            lines.append(f"| {g['kind']} | `{g['mitre']}` | {g['confidence']} | `{g['indicator'].replace('|', ' ')}` |")
+    if conf["next_steps"]:
+        lines.extend(["", "**Recommended Next Steps**:"])
+        for i, step in enumerate(conf["next_steps"], start=1):
+            lines.append(f"{i}. {step}")
+    lines.append("")
     lines.extend([
         "## 1. What Is This File?",
         _defang_text(str(rec.get("what_is_it") or rec.get("ai_summary") or "")),
@@ -664,6 +864,7 @@ def _svg_flow_dag(rec: Dict[str, Any]) -> str:
 
 def generate_artifact_html(rec: Dict[str, Any]) -> str:
     coc = _compute_chain_of_custody(rec)
+    conf = _build_static_confidence_profile(rec)
     score = int(rec.get("risk_score") or 0)
     # Witcher palette: Crimson primary for high risk, Amber for medium, Emerald for low
     accent = "#dc2626" if score >= 75 else ("#d97706" if score >= 45 else "#059669")
@@ -700,13 +901,21 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
         f"Static sweep identified {n_urls} defanged URL(s) and {n_ips} IP indicator(s). "
         f"Evidence digest is anchored in Chain of Custody to detect post-export tampering."
     )
-    verdict_note = (
-        f"Scored {score}/100 ({verdict_short}). Treat this sample as untrusted: isolate affected endpoints, "
-        f"hunt for the defanged indicators below, and validate the draft YARA rule before deployment."
-        if score >= 45 else
-        f"Scored {score}/100 ({verdict_short}). Low static risk observed; still verify hash provenance "
-        f"and runtime telemetry before approving execution in production."
-    )
+    if conf["level"] == "limited":
+        verdict_note = (
+            f"Scored {score}/100 ({verdict_short}). Static analysis reached a limit (see Appendix 01); "
+            f"do not treat zero extracted IOCs as clean. Isolate and obtain an unpacked dump or runtime trace."
+        )
+    elif score >= 45:
+        verdict_note = (
+            f"Scored {score}/100 ({verdict_short}). Treat this sample as untrusted: isolate affected endpoints, "
+            f"hunt for the defanged indicators below, and validate the draft YARA rule before deployment."
+        )
+    else:
+        verdict_note = (
+            f"Scored {score}/100 ({verdict_short}). Low static risk observed; still verify hash provenance "
+            f"and runtime telemetry before approving execution in production."
+        )
 
     bar_svg = _svg_bar_chart(rec.get("sections") or [], overall_ent)
     pie_html = _svg_pie_chart(rec)
@@ -753,6 +962,41 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
         for ip in (rec.get("embedded_ips") or [])
     )
     yara_block = _h(rec.get("yara_draft") or "")
+    guard_rows_html = "".join(
+        f"<tr><td><span class='guard-pill'>{_h(g['kind'])}</span></td>"
+        f"<td><code>{_h(g['mitre'])}</code></td>"
+        f"<td>{_h(g['confidence'].upper())}</td>"
+        f"<td><code>{_h(g['indicator'])}</code></td></tr>"
+        for g in conf["guards"]
+    )
+    conf_steps_html = "".join(f"<li>{_h(s)}</li>" for s in conf["next_steps"])
+    conf_guards_block = (
+        "<table class='conf-tbl'><thead><tr><th style='width:22%'>Guard Type</th><th style='width:14%'>MITRE</th>"
+        "<th style='width:14%'>Confidence</th><th style='width:50%'>Indicator</th></tr></thead>"
+        f"<tbody>{guard_rows_html}</tbody></table>"
+        if guard_rows_html
+        else ""
+    )
+    conf_steps_block = (
+        f"<div class='conf-steps-h'>Recommended Next Steps</div><ol class='conf-steps'>{conf_steps_html}</ol>"
+        if conf_steps_html
+        else ""
+    )
+    conf_card_html = (
+        f"<div class='conf-card' style='background:{conf['bg']};border-color:{conf['border']};border-left-color:{conf['accent']};'>"
+        f"<div class='conf-head'>"
+        f"<span class='conf-badge' style='background:{conf['accent']};color:#ffffff;'>{_h(conf['label'])}</span>"
+        f"<span class='conf-mode'>{_h(conf['evidence_mode'])}</span>"
+        f"</div>"
+        f"<p class='conf-note' style='color:{conf['ink']};'>{_h(conf['reason'])}</p>"
+        f"<table class='conf-kv'><tbody><tr>"
+        f"<td><span class='conf-k'>Blind Spot Status</span><div class='conf-v'>{_h(conf['blind_status'])}</div></td>"
+        f"<td><span class='conf-k'>Protector / Packer</span><div class='conf-v'>{_h(conf['protector'])}</div></td>"
+        f"<td><span class='conf-k'>Env Guards Flagged</span><div class='conf-v'>{conf['guard_count']}</div></td>"
+        f"</tr></tbody></table>"
+        f"{conf_guards_block}{conf_steps_block}"
+        f"</div>"
+    )
     logo_html = f"<img class='banner-logo' src='{logo_uri}' alt='Witcher'>" if logo_uri else ""
     logo_sm = f"<img class='run-logo' src='{logo_uri}' alt='Witcher'>" if logo_uri else ""
 
@@ -890,15 +1134,17 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
   }}
   .risk-pill {{
     display: inline-block;
-    margin-top: 4px;
+    margin-top: 5px;
     background: {accent};
     color: #ffffff;
-    font-size: 7pt;
+    font-size: 6.8pt;
     font-weight: 700;
-    letter-spacing: 0.8px;
-    padding: 2.5px 9px;
+    letter-spacing: 0.7px;
+    line-height: 1.1;
+    padding: 3.5px 9px;
     border-radius: 999px;
     text-transform: uppercase;
+    vertical-align: middle;
   }}
 
   /* === 2-COLUMN EDITORIAL GRID === */
@@ -1117,6 +1363,119 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
   .coc-row {{ margin-bottom: 4px; word-break: break-all; }}
   .coc-k {{ color: #7f1d1d; font-size: 6.6pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; display: inline-block; min-width: 112px; }}
   .dag-box {{ margin: 6px 0 14px 0; break-inside: avoid; }}
+  .conf-pill-cover {{
+    display: inline-block;
+    margin-top: 5px;
+    margin-left: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-family: DejaVu Sans Mono, monospace;
+    font-size: 6.6pt;
+    font-weight: 700;
+    letter-spacing: 0.35px;
+    line-height: 1.1;
+    text-transform: uppercase;
+    vertical-align: middle;
+  }}
+  .conf-card {{
+    border: 1px solid #cbd5e1;
+    border-left: 4px solid #334155;
+    border-radius: 5px;
+    padding: 11px 13px;
+    margin: 6px 0 10px 0;
+    break-inside: avoid;
+  }}
+  .conf-head {{
+    display: table;
+    width: 100%;
+    margin-bottom: 7px;
+  }}
+  .conf-badge {{
+    display: inline-block;
+    padding: 2.5px 8px;
+    border-radius: 4px;
+    font-family: DejaVu Sans Mono, monospace;
+    font-size: 6.8pt;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
+  }}
+  .conf-mode {{
+    display: table-cell;
+    text-align: right;
+    vertical-align: middle;
+    font-family: DejaVu Sans Mono, monospace;
+    font-size: 6.9pt;
+    color: #475569;
+  }}
+  .conf-note {{
+    margin: 0 0 8px 0;
+    font-size: 7.7pt;
+    line-height: 1.48;
+  }}
+  table.conf-kv {{
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0 0 4px 0;
+    table-layout: fixed;
+  }}
+  table.conf-kv td {{
+    border: 1px solid rgba(15, 23, 42, 0.08);
+    background: rgba(255, 255, 255, 0.72) !important;
+    padding: 5px 8px;
+    vertical-align: top;
+  }}
+  .conf-k {{
+    display: block;
+    font-family: DejaVu Sans Mono, monospace;
+    font-size: 6pt;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.45px;
+    color: #64748b;
+    margin-bottom: 2px;
+  }}
+  .conf-v {{
+    font-size: 7.4pt;
+    font-weight: 700;
+    color: #0f172a;
+    word-break: break-word;
+  }}
+  table.conf-tbl {{
+    margin-top: 8px;
+    font-size: 7.2pt;
+  }}
+  table.conf-tbl code {{ word-break: break-all; }}
+  .guard-pill {{
+    display: inline-block;
+    background: #0f172a;
+    color: #f8fafc;
+    font-family: DejaVu Sans Mono, monospace;
+    font-size: 6.1pt;
+    font-weight: 700;
+    padding: 1.5px 6px;
+    border-radius: 3px;
+    text-transform: uppercase;
+  }}
+  .conf-steps-h {{
+    margin-top: 10px;
+    padding-top: 7px;
+    border-top: 1px solid rgba(15, 23, 42, 0.08);
+    font-family: DejaVu Sans Mono, monospace;
+    font-size: 6.6pt;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.45px;
+    color: #0f172a;
+  }}
+  .conf-steps {{
+    margin: 3px 0 0 16px;
+    padding: 0;
+    font-size: 7.3pt;
+    line-height: 1.44;
+    color: #334155;
+  }}
+  .conf-steps li {{ margin-bottom: 2px; }}
   .yara-wrap {{ background: #090a0d; color: #e2e8f0; border-left: 4px solid #dc2626; border-radius: 5px; padding: 10px 12px; font-family: DejaVu Sans Mono, monospace; font-size: 6.8pt; white-space: pre-wrap; word-break: break-word; break-inside: avoid; }}
 </style>
 </head>
@@ -1143,6 +1502,7 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
       <div class="meta-float-row"><strong>Sample:</strong> {_h(short_name)}</div>
       <div class="meta-float-row"><strong>Date (UTC):</strong> {_h(coc['report_generated_at_utc'])}</div>
       <span class="risk-pill">{_h(verdict_short)} &middot; {score}/100</span>
+      <span class="conf-pill-cover" style="background:{conf['bg']};border:1px solid {conf['border']};color:{conf['ink']};">{_h(conf['short_label'])}</span>
     </div>
 
     <div class="cols">
@@ -1200,11 +1560,14 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
 
     {"<h2><span class='sec-num'>00.</span> Behavioral Flow Graph (DAG)</h2><div class='dag-box'>" + dag_svg + "</div>" if dag_svg else ""}
 
-    {"<h2><span class='sec-num'>01.</span> Execution &amp; Behavioral Flow</h2><table><thead><tr><th style='width:5%'>#</th><th style='width:18%'>Stage</th><th style='width:24%'>Node</th><th style='width:37%'>Detail</th><th style='width:16%'>MITRE</th></tr></thead><tbody>" + flow_rows + "</tbody></table>" if flow_rows else ""}
+    <h2><span class="sec-num">01.</span> Static Confidence &amp; Analysis Limits</h2>
+    {conf_card_html}
 
-    {"<h2><span class='sec-num'>02.</span> Deobfuscated / Decoded Layers</h2>" + dec_html if dec_html else ""}
+    {"<h2><span class='sec-num'>02.</span> Execution &amp; Behavioral Flow</h2><table><thead><tr><th style='width:5%'>#</th><th style='width:18%'>Stage</th><th style='width:24%'>Node</th><th style='width:37%'>Detail</th><th style='width:16%'>MITRE</th></tr></thead><tbody>" + flow_rows + "</tbody></table>" if flow_rows else ""}
 
-    <h2><span class="sec-num">03.</span> Chain of Custody</h2>
+    {"<h2><span class='sec-num'>03.</span> Deobfuscated / Decoded Layers</h2>" + dec_html if dec_html else ""}
+
+    <h2><span class="sec-num">04.</span> Chain of Custody</h2>
     <div class="coc">
       <div class="coc-row"><span class="coc-k">Case ID</span><code>{_h(coc['case_id'])}</code></div>
       <div class="coc-row"><span class="coc-k">Artifact SHA-256</span><code>{_h(coc['artifact_sha256'])}</code></div>
@@ -1214,13 +1577,13 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
       <div class="coc-row" style="color:#7f1d1d;margin-top:4px;">{_h(coc['integrity_note'])}</div>
     </div>
 
-    {"<h2><span class='sec-num'>04.</span> Binary Sections &amp; Entropy</h2><table><thead><tr><th style='width:15%'>Name</th><th style='width:11%'>Offset</th><th style='width:9%'>Size</th><th style='width:14%'>Entropy</th><th style='width:8%'>Flags</th><th style='width:43%'>Notes</th></tr></thead><tbody>" + sec_rows_html + "</tbody></table>" if sec_rows_html else ""}
+    {"<h2><span class='sec-num'>05.</span> Binary Sections &amp; Entropy</h2><table><thead><tr><th style='width:15%'>Name</th><th style='width:11%'>Offset</th><th style='width:9%'>Size</th><th style='width:14%'>Entropy</th><th style='width:8%'>Flags</th><th style='width:43%'>Notes</th></tr></thead><tbody>" + sec_rows_html + "</tbody></table>" if sec_rows_html else ""}
 
-    {"<h2><span class='sec-num'>05.</span> Capabilities &amp; MITRE ATT&amp;CK</h2><table><thead><tr><th style='width:26%'>Indicator</th><th style='width:42%'>Capability</th><th style='width:16%'>Category</th><th style='width:16%'>MITRE</th></tr></thead><tbody>" + cap_rows + "</tbody></table>" if cap_rows else ""}
+    {"<h2><span class='sec-num'>06.</span> Capabilities &amp; MITRE ATT&amp;CK</h2><table><thead><tr><th style='width:26%'>Indicator</th><th style='width:42%'>Capability</th><th style='width:16%'>Category</th><th style='width:16%'>MITRE</th></tr></thead><tbody>" + cap_rows + "</tbody></table>" if cap_rows else ""}
 
-    {"<h2><span class='sec-num'>06.</span> Extracted Network IOCs (Defanged)</h2><ul class='ioc-list'>" + ioc_items + "</ul>" if ioc_items else ""}
+    {"<h2><span class='sec-num'>07.</span> Extracted Network IOCs (Defanged)</h2><ul class='ioc-list'>" + ioc_items + "</ul>" if ioc_items else ""}
 
-    {"<h2><span class='sec-num'>07.</span> Auto-Generated YARA Draft</h2><div class='yara-wrap'>" + yara_block + "</div>" if yara_block else ""}
+    {"<h2><span class='sec-num'>08.</span> Auto-Generated YARA Draft</h2><div class='yara-wrap'>" + yara_block + "</div>" if yara_block else ""}
   </div>
 </body>
 </html>"""
