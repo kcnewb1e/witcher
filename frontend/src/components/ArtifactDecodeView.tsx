@@ -50,9 +50,19 @@ export function ArtifactDecodeView({ record }: Props) {
 
       {/* Unpacked Payloads & Attempt Log */}
       <section className="space-y-2.5">
-        <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+        <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-200">
           <Package weight="duotone" className="w-4 h-4 text-emerald-400" />
           <span>Unpacked / Decrypted Payloads ({record.unpacked_children.length}) &amp; Strategy Log ({record.unpack_attempts.length})</span>
+          {record.unpack_attempts.length > 0 && (() => {
+            const ok = record.unpack_attempts.filter((a) => a.status === "success").length;
+            const fail = record.unpack_attempts.filter((a) => a.status === "error" || a.status === "no_payload").length;
+            const skip = record.unpack_attempts.filter((a) => a.status === "skipped").length;
+            return (
+              <span className="px-1.5 py-0.5 rounded bg-[#131823] border border-white/[0.08] font-mono-tech text-[9.5px] font-normal text-slate-300">
+                {ok} ok / {fail} no-hit / {skip} skipped
+              </span>
+            );
+          })()}
         </div>
         {record.unpacked_children.length > 0 && (
           <div className="grid sm:grid-cols-2 gap-2.5">

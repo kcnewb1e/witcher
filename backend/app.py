@@ -1210,6 +1210,7 @@ def export_artifact_iocs_endpoint(
 def export_artifact_detections_endpoint(
     case_id: str,
     fmt: str = Query("suricata", pattern="^(suricata|sigma|stix)$"),
+    include_noise: bool = Query(False),
 ) -> Response:
     """Export operational Suricata rules, Sigma YAML, or STIX 2.1 bundle for an artifact case."""
     from backend.analyzers.detection_exporter import export_detections
@@ -1218,7 +1219,7 @@ def export_artifact_detections_endpoint(
     if data is None:
         raise HTTPException(status_code=404, detail="Artifact case not found")
     rec = ArtifactFlowRecord(**data)
-    content, media_type, ext = export_detections(rec, fmt=fmt)
+    content, media_type, ext = export_detections(rec, fmt=fmt, include_noise=include_noise)
     return Response(
         content=content.encode("utf-8"),
         media_type=media_type,

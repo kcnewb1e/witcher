@@ -144,7 +144,21 @@ def _build_static_confidence_profile(rec: Dict[str, Any]) -> Dict[str, Any]:
         })
     guard_count = int(ks.get("count") or len(guards)) if ks.get("detected") else 0
 
-    if is_blind_active:
+    is_partial_unpack = bs_type == "partial_unpack"
+    residual_reasons = [str(r) for r in (blind.get("residual_reasons") or []) if r][:6]
+    if is_partial_unpack:
+        level = "moderate"
+        label = "PARTIAL UNPACK (VERIFY DYNAMIC)"
+        short_label = "Confidence: PARTIAL"
+        accent = "#d97706"
+        bg = "#fffbeb"
+        border = "#fde68a"
+        ink = "#92400e"
+        reason = (
+            str(blind.get("reason") or "Partial static unpack: some payload data was recovered, but encrypted or skipped residuals remain.")
+            + (" Residuals: " + " | ".join(residual_reasons) if residual_reasons else "")
+        )
+    elif is_blind_active:
         level = "limited"
         label = "LIMITED (STATIC BLIND SPOT)"
         short_label = "Confidence: LIMITED"
@@ -237,7 +251,9 @@ def _build_static_confidence_profile(rec: Dict[str, Any]) -> Dict[str, Any]:
         if has_dyn
         else "Static-only (zero execution on host)"
     )
-    if bs_resolved:
+    if is_partial_unpack:
+        blind_status = f"Partial unpack ({len(residual_reasons)} residual)"
+    elif bs_resolved:
         blind_status = "Resolved by static unpack"
     elif is_blind_active:
         if bs_type == "encrypted_packer" or is_packer_blind:
@@ -250,14 +266,17 @@ def _build_static_confidence_profile(rec: Dict[str, Any]) -> Dict[str, Any]:
         blind_status = "None detected"
 
     next_steps: List[str] = []
-    if is_blind_active or (packed_suspect and not (has_urls or has_ips)):
+    if is_partial_unpack:
+        next_steps.append("Static unpacking was only partial: run the sample inside an isolated sandbox VM to expose remaining encrypted or gated stages.")
+        next_steps.append("Capture a post-unpack memory dump or upload runtime logs (Zeek/HAR or Sysmon/Procmon) to Dynamic Trace Comparison.")
+    elif is_blind_active or (packed_suspect and not (has_urls or has_ips)):
         next_steps.append("Run the sample only inside an isolated, network-segmented sandbox VM and capture a post-unpack memory dump.")
         next_steps.append("Re-upload the unpacked dump to Witcher for full static extraction of strings, imports, and IOCs.")
         if packer.get("is_commercial_virtualizer"):
             next_steps.append("For VMProtect-class virtualizers, try the optional air-gapped Wine/Unicorn sidecars (--network none) before full dynamic analysis.")
     if guard_count > 0:
         next_steps.append("Review the guard indicators below before assuming sandbox silence means benign behavior.")
-    if not has_dyn and (is_blind_active or guard_count > 0 or packed_suspect):
+    if not has_dyn and not is_partial_unpack and (is_blind_active or guard_count > 0 or packed_suspect):
         next_steps.append("Upload Zeek TSV, HAR JSON, or plain-text/CSV runtime logs (e.g., Sysmon/Procmon) to Dynamic Trace Comparison to corroborate static predictions.")
 
     return {
@@ -375,9 +394,10 @@ def generate_artifact_markdown(rec: Dict[str, Any]) -> str:
 
     caps = rec.get("capabilities") or []
     if caps:
-        lines.extend(["", "## 7. Capabilities & MITRE ATT&CK", "| Indicator | Capability | Category | MITRE |", "|---|---|---|---|"])
+        lines.extend(["", "## 7. Capabilities & MITRE ATT&CK", "| Indicator | Capability | Source | Category | MITRE |", "|---|---|---|---|---|"])
         for c in caps[:30]:
-            lines.append(f"| `{c.get('indicator')}` | {c.get('capability')} | {c.get('category')} | {c.get('mitre') or '-'} |")
+            src = str(c.get("source_ref") or "static").replace("|", " ")
+            lines.append(f"| `{c.get('indicator')}` | {c.get('capability')} | `{src}` | {c.get('category')} | {c.get('mitre') or '-'} |")
 
     urls = rec.get("embedded_urls") or []
     ips = rec.get("embedded_ips") or []
@@ -948,8 +968,18 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
             f"<td>{_h(''.join(s.get('flags') or []))}</td><td>{_h(s.get('note') or '-')}</td></tr>"
         )
     sec_rows_html = "".join(sec_rows)
+    def _cap_src_pill(src_raw: str) -> str:
+        s = (src_raw or "").strip()
+        if s.startswith("decoded:"):
+            return f"<span class='src-pill src-decoded'>DECODED</span><div class='src-sub'>{_h(s[8:34])}</div>"
+        if s.startswith("import:"):
+            return f"<span class='src-pill src-import'>IMPORT</span><div class='src-sub'>{_h(s[7:30])}</div>"
+        sub = s.split(":", 1)[-1][:24] if s else "static"
+        return f"<span class='src-pill src-static'>STATIC</span><div class='src-sub'>{_h(sub)}</div>"
+
     cap_rows = "".join(
         f"<tr><td><code>{_h(c.get('indicator'))}</code></td><td>{_h(c.get('capability'))}</td>"
+        f"<td>{_cap_src_pill(str(c.get('source_ref') or ''))}</td>"
         f"<td>{_h(c.get('category'))}</td><td><code>{_h(c.get('mitre') or '-')}</code></td></tr>"
         for c in (rec.get("capabilities") or [])[:30]
     )
@@ -1457,6 +1487,19 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
     border-radius: 3px;
     text-transform: uppercase;
   }}
+  .src-pill {{
+    display: inline-block;
+    font-family: DejaVu Sans Mono, monospace;
+    font-size: 5.8pt;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 3px;
+    text-transform: uppercase;
+  }}
+  .src-decoded {{ background: #d1fae5; color: #065f46; }}
+  .src-import {{ background: #e2e8f0; color: #334155; }}
+  .src-static {{ background: #fef3c7; color: #92400e; }}
+  .src-sub {{ font-family: DejaVu Sans Mono, monospace; font-size: 5.6pt; color: #64748b; margin-top: 1px; word-break: break-all; }}
   .conf-steps-h {{
     margin-top: 10px;
     padding-top: 7px;
@@ -1579,7 +1622,7 @@ def generate_artifact_html(rec: Dict[str, Any]) -> str:
 
     {"<h2><span class='sec-num'>05.</span> Binary Sections &amp; Entropy</h2><table><thead><tr><th style='width:15%'>Name</th><th style='width:11%'>Offset</th><th style='width:9%'>Size</th><th style='width:14%'>Entropy</th><th style='width:8%'>Flags</th><th style='width:43%'>Notes</th></tr></thead><tbody>" + sec_rows_html + "</tbody></table>" if sec_rows_html else ""}
 
-    {"<h2><span class='sec-num'>06.</span> Capabilities &amp; MITRE ATT&amp;CK</h2><table><thead><tr><th style='width:26%'>Indicator</th><th style='width:42%'>Capability</th><th style='width:16%'>Category</th><th style='width:16%'>MITRE</th></tr></thead><tbody>" + cap_rows + "</tbody></table>" if cap_rows else ""}
+    {"<h2><span class='sec-num'>06.</span> Capabilities &amp; MITRE ATT&amp;CK</h2><table><thead><tr><th style='width:22%'>Indicator</th><th style='width:34%'>Capability</th><th style='width:18%'>Source</th><th style='width:12%'>Category</th><th style='width:14%'>MITRE</th></tr></thead><tbody>" + cap_rows + "</tbody></table>" if cap_rows else ""}
 
     {"<h2><span class='sec-num'>07.</span> Extracted Network IOCs (Defanged)</h2><ul class='ioc-list'>" + ioc_items + "</ul>" if ioc_items else ""}
 

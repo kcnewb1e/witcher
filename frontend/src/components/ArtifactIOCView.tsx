@@ -513,12 +513,26 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
 
       {/* Commercial Packer / Virtualizer Blind-Spot Banner (mutates to resolved style once Tier 2 unpack recovers IOCs) */}
       {record.packer_report?.is_static_blind_spot && (() => {
-        const bsResolved = record.network_blind_spot && record.network_blind_spot.active === false && record.network_blind_spot.blind_spot_type === "resolved_by_unpack";
+        const bsType = record.network_blind_spot?.blind_spot_type || "";
+        const bsResolved = record.network_blind_spot && record.network_blind_spot.active === false && bsType === "resolved_by_unpack";
+        const bsPartial = bsType === "partial_unpack";
+        const residuals = record.network_blind_spot?.residual_reasons || [];
+        const sectionCls = bsResolved
+          ? "bg-emerald-950/25 border-emerald-600/50"
+          : bsPartial
+          ? "bg-amber-950/30 border-amber-600/60"
+          : "bg-red-950/35 border-red-700/60";
+        const titleCls = bsResolved ? "text-emerald-300" : bsPartial ? "text-amber-300" : "text-red-300";
+        const titlePrefix = bsResolved
+          ? "Static Blind Spot Resolved: "
+          : bsPartial
+          ? "Partial Unpack (Verify Dynamic): "
+          : "Static Blind Spot: ";
         return (
-        <section className={`${bsResolved ? "bg-emerald-950/25 border-emerald-600/50" : "bg-red-950/35 border-red-700/60"} border rounded-lg p-4 space-y-2.5 text-xs`}>
+        <section className={`${sectionCls} border rounded-lg p-4 space-y-2.5 text-xs`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className={`font-mono-tech text-[11px] font-bold uppercase ${bsResolved ? "text-emerald-300" : "text-red-300"}`}>
-              {bsResolved ? "Static Blind Spot Resolved: " : "Static Blind Spot: "}{record.packer_report.protector} ({record.packer_report.kind})
+            <span className={`font-mono-tech text-[11px] font-bold uppercase ${titleCls}`}>
+              {titlePrefix}{record.packer_report.protector} ({record.packer_report.kind})
             </span>
             <div className="flex flex-wrap gap-1.5 font-mono-tech text-[9.5px]">
               {record.packer_report.raw_text_wiped && (
@@ -538,6 +552,13 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
               )}
             </div>
           </div>
+          {bsPartial && residuals.length > 0 && (
+            <ul className="list-disc list-inside space-y-0.5 text-[11px] text-amber-100/90 bg-amber-950/30 border border-amber-800/40 rounded px-2.5 py-1.5">
+              {residuals.map((r, ri) => (
+                <li key={ri}>{r}</li>
+              ))}
+            </ul>
+          )}
           <p className="text-red-100/90 leading-snug">{record.packer_report.static_limit_reason}</p>
           {record.packer_report.masquerade_hint && (
             <p className="text-[11px] text-amber-200/90">{record.packer_report.masquerade_hint.reason}</p>
@@ -805,11 +826,27 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
             <div className="text-xs text-slate-500">No malicious capability indicators detected.</div>
           ) : (
             <div className="space-y-1.5 max-h-72 overflow-y-auto">
-              {record.capabilities.map((c, i) => (
+              {record.capabilities.map((c, i) => {
+                const ref = (c.source_ref || "").trim();
+                const isDecoded = ref.startsWith("decoded:");
+                const isImport = ref.startsWith("import:");
+                const srcBadgeCls = isDecoded
+                  ? "bg-emerald-950/60 border-emerald-700/60 text-emerald-200"
+                  : isImport
+                  ? "bg-slate-900/80 border-slate-600/70 text-slate-300"
+                  : "bg-amber-950/50 border-amber-700/60 text-amber-200";
+                const srcLabel = isDecoded ? "DECODED" : isImport ? "IMPORT" : "STATIC";
+                return (
                 <div key={i} className="px-2.5 py-2 rounded bg-[#131823] border border-white/[0.05] text-xs break-words [overflow-wrap:anywhere]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-mono-tech text-slate-100 text-[11px] break-all">{c.indicator}</span>
                     <div className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        title={ref || "static"}
+                        className={`px-1.5 py-0.5 rounded border font-mono-tech text-[9px] uppercase ${srcBadgeCls}`}
+                      >
+                        {srcLabel}
+                      </span>
                       <span className="px-1.5 py-0.5 rounded bg-white/[0.05] font-mono-tech text-[9px] text-slate-400 uppercase">
                         {c.category}
                       </span>
@@ -821,8 +858,10 @@ export function ArtifactIOCView({ record, onRecordUpdated }: Props) {
                     </div>
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">{c.capability}</div>
+                  {ref && <div className="text-[9.5px] font-mono-tech text-slate-500 mt-0.5">{ref}</div>}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

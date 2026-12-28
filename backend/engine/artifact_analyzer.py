@@ -211,6 +211,7 @@ def _scan_embedded_templates_and_obf(
                     category=category,
                     severity=severity,
                     mitre=mitre_id,
+                    source_ref="static:template_scan",
                 )
             )
 
@@ -263,6 +264,123 @@ def _scan_embedded_templates_and_obf(
                 nested_depth=1,
             )
         )
+
+
+def _tag_capability_sources(caps: List[ArtifactCapability], default_source: str, import_symbols: Optional[set[str]] = None) -> List[ArtifactCapability]:
+    """Attach consistent provenance tags (import:*, decoded:*, static:*) to capabilities lacking source_ref."""
+    out: List[ArtifactCapability] = []
+    sym_set = import_symbols or set()
+    for c in caps:
+        ref = (c.source_ref or "").strip()
+        if not ref:
+            if c.indicator in sym_set or "::" in (c.indicator or "") or c.category in ("import", "api"):
+                ref = f"import:{default_source.split(':', 1)[-1]}"
+            else:
+                ref = default_source
+            c = c.model_copy(update={"source_ref": ref})
+        out.append(c)
+    return out
+
+
+def _assess_unpack_completeness(
+    rec: ArtifactFlowRecord,
+    skipped_count: int = 0,
+    hit_depth_limit: bool = False,
+) -> Tuple[str, List[str]]:
+    """Determine honestly whether static unpacking fully resolved a blind spot or was only partial."""
+    reasons: List[str] = []
+    if skipped_count > 0:
+        reasons.append(f"Auto-unpack cap skipped {skipped_count} additional carved/recovered payload(s).")
+    if hit_depth_limit:
+        reasons.append("Recursive unpacking stopped at max depth limit (L2).")
+
+    ok_targets = {
+        (a.target or "").lower()
+        for a in (rec.unpack_attempts or [])
+        if a.status == "success"
+    }
+    full_ok = "full" in ok_targets
+    if not full_ok:
+        for sec in rec.sections or []:
+            sname = str(sec.name or "")
+            if float(sec.entropy or 0.0) >= 7.2 and int(sec.size or 0) >= 8192:
+                if sname.lower() not in ok_targets and not any(sname.lower() in t for t in ok_targets if t):
+                    reasons.append(f"Residual high-entropy section {sname} (ent {sec.entropy:.2f}, {sec.size:,} B).")
+                    if len(reasons) >= 5:
+                        break
+
+    packer = rec.packer_report or {}
+    if packer.get("is_static_blind_spot"):
+        failed_cnt = sum(1 for a in (rec.unpack_attempts or []) if a.status in ("no_payload", "error", "skipped"))
+        if failed_cnt > 0 and not full_ok:
+            reasons.append(f"{failed_cnt} unpack strategy attempt(s) returned no payload, error, or were skipped.")
+
+    for ch in rec.unpacked_children or []:
+        if ch.is_known_good_lib:
+            continue
+        if float(ch.entropy_after or 0.0) >= 7.4 and not ch.embedded_urls and not ch.embedded_ips and ch.capabilities_count == 0:
+            reasons.append(f"Child {ch.child_id} ({ch.method}) remains high-entropy ({ch.entropy_after:.2f}) with zero IOCs/capabilities.")
+
+    if reasons:
+        return "partial_unpack", reasons[:6]
+    return "resolved_by_unpack", []
+
+
+def _apply_unpack_blind_spot_status(
+    rec: ArtifactFlowRecord,
+    method_label: str,
+    skipped_count: int = 0,
+    hit_depth_limit: bool = False,
+) -> None:
+    """Update network_blind_spot honestly to partial_unpack vs resolved_by_unpack."""
+    non_lib_children = [c for c in (rec.unpacked_children or []) if not c.is_known_good_lib]
+    if not non_lib_children:
+        return
+    recovered_any = any(
+        c.embedded_urls or c.embedded_ips or c.capabilities_count > 0 for c in non_lib_children
+    ) or bool(rec.decoded_layers)
+    prev_bs = rec.network_blind_spot or {}
+    had_blind_spot = bool(prev_bs.get("active")) or bool((rec.packer_report or {}).get("is_static_blind_spot"))
+    if not had_blind_spot and skipped_count == 0 and not hit_depth_limit:
+        return
+
+    bs_type, residual_reasons = _assess_unpack_completeness(
+        rec, skipped_count=skipped_count, hit_depth_limit=hit_depth_limit
+    )
+    if not recovered_any:
+        return
+
+    if bs_type == "partial_unpack":
+        rec.network_blind_spot = {
+            "active": True,
+            "severity": "medium",
+            "blind_spot_type": "partial_unpack",
+            "protector": str((rec.packer_report or {}).get("protector") or prev_bs.get("protector") or ""),
+            "network_api_count": int(prev_bs.get("network_api_count") or len(rec.imports)),
+            "sample_apis": list(prev_bs.get("sample_apis") or []),
+            "encoded_strings_count": int(prev_bs.get("encoded_strings_count") or 0),
+            "decoded_strings_count": len(rec.decoded_layers),
+            "residual_reasons": residual_reasons,
+            "reason": (
+                f"Partial static unpack via {method_label}: some payload data was recovered, "
+                f"but {len(residual_reasons)} unresolved indicator(s) remain."
+            ),
+            "recommendation": "Pivot to isolated dynamic analysis or memory dumping to inspect remaining encrypted/gated stages.",
+        }
+    else:
+        rec.network_blind_spot = {
+            "active": False,
+            "severity": "none",
+            "blind_spot_type": "resolved_by_unpack",
+            "protector": str((rec.packer_report or {}).get("protector") or prev_bs.get("protector") or ""),
+            "network_api_count": int(prev_bs.get("network_api_count") or len(rec.imports)),
+            "sample_apis": [],
+            "encoded_strings_count": 0,
+            "decoded_strings_count": len(rec.decoded_layers),
+            "residual_reasons": [],
+            "reason": f"Static blind spot resolved via {method_label}; decrypted payload indicators recovered.",
+            "recommendation": "",
+        }
 
 
 def _merge_child_flow_into_parent(
@@ -418,10 +536,15 @@ def _merge_child_flow_into_parent(
             "dropped_noise_ips": (parent.ioc_details or {}).get("dropped_noise_ips", 0),
         }
         seen_caps = {c.indicator for c in parent.capabilities}
+        method_short = (child_meta.method or "unpack").split(":", 1)[0][:20]
         for cc in child.capabilities:
             if cc.indicator not in seen_caps:
                 seen_caps.add(cc.indicator)
-                parent.capabilities.append(cc)
+                orig_ref = (cc.source_ref or "").strip()
+                new_ref = f"decoded:L{child_meta.depth}/{method_short}"
+                if orig_ref and not orig_ref.startswith("decoded:"):
+                    new_ref = f"{new_ref} ({orig_ref[:32]})"
+                parent.capabilities.append(cc.model_copy(update={"source_ref": new_ref}))
         for dl in child.decoded_layers[:6]:
             parent.decoded_layers.append(dl.model_copy(update={"layer": f"[Unpacked L{child_meta.depth}] {dl.layer}"}))
         delta_unpack = 16 if child.risk_score >= 45 else (10 if (child.capabilities or child.embedded_urls) else 0)
@@ -540,7 +663,8 @@ async def analyze_artifact_flow(
         overlay_off = int(pe_meta.get("overlay_offset") or 0)
         overlay_size = int(pe_meta.get("overlay_size") or 0)
         upx_hint = any("upx" in p.lower() for p in (pe_meta.get("packer_hints") or []))
-        capabilities.extend(pe_meta["capabilities"])
+        pe_imp_syms = {imp.symbol for imp in pe_meta["imports"] if imp.symbol}
+        capabilities.extend(_tag_capability_sources(pe_meta["capabilities"], "static:pe", pe_imp_syms))
         arch = pe_meta["arch"]
         compile_ts = pe_meta["compile_timestamp"]
         imphash = pe_meta["imphash"]
@@ -559,7 +683,8 @@ async def analyze_artifact_flow(
             entry_offset = dotnet_meta["bsjb_offset"]
             packed_flag = False
             imports.extend(dotnet_meta["imports"])
-            capabilities.extend(dotnet_meta["capabilities"])
+            dn_imp_syms = {imp.symbol for imp in dotnet_meta["imports"] if imp.symbol}
+            capabilities.extend(_tag_capability_sources(dotnet_meta["capabilities"], "static:dotnet", dn_imp_syms))
             # Mark #Strings-only tokens as symbol_only so DAG never creates fake INVOKES edges
             for km in dotnet_meta["key_methods"][:20]:
                 functions.append(ArtifactFunctionInfo(name=km, display_name=f"{km}()", offset=dotnet_meta["bsjb_offset"], symbol_only=True))
@@ -602,7 +727,8 @@ async def analyze_artifact_flow(
         sections = elf_meta["sections"]
         imports = elf_meta["imports"]
         exports = elf_meta["exports"]
-        capabilities.extend(elf_meta["capabilities"])
+        elf_imp_syms = {imp.symbol for imp in elf_meta["imports"] if imp.symbol}
+        capabilities.extend(_tag_capability_sources(elf_meta["capabilities"], "static:elf", elf_imp_syms))
         inline_syscalls = elf_meta["inline_syscalls"]
         arch = elf_meta["arch"]
         compiler_or_runtime = f"Go {go_meta['go_version']}" if go_meta else ("Stripped ELF" if elf_meta["stripped"] else "ELF w/ symbols")
@@ -628,7 +754,7 @@ async def analyze_artifact_flow(
     elif apk_meta:
         sections = apk_meta["sections"]
         imports = apk_meta["imports"]
-        capabilities.extend(apk_meta["capabilities"])
+        capabilities.extend(_tag_capability_sources(apk_meta["capabilities"], "static:apk"))
         decoded_layers.extend(apk_meta["decoded_layers"])
         signature_info = apk_meta["signature_info"]
         arch = apk_meta["arch"]
@@ -641,7 +767,7 @@ async def analyze_artifact_flow(
         ascii_strings = list(apk_meta.get("dex_strings") or []) + ascii_strings
     elif jar_meta:
         sections = jar_meta["sections"]
-        capabilities.extend(jar_meta["capabilities"])
+        capabilities.extend(_tag_capability_sources(jar_meta["capabilities"], "decoded:jvm"))
         decoded_layers.extend(jar_meta["decoded_layers"])
         compiler_or_runtime = jar_meta["compiler_or_runtime"]
         entry_label = jar_meta["entry_label"]
@@ -652,7 +778,7 @@ async def analyze_artifact_flow(
     elif not is_binary_fmt:
         script_res = analyze_script_text(raw_script_slice, ecosystem)
         decoded_layers = script_res["decoded_layers"]
-        capabilities.extend(script_res["capabilities"])
+        capabilities.extend(_tag_capability_sources(script_res["capabilities"], "decoded:script"))
         functions = script_res["functions"]
         for mod in script_res["script_imports"]:
             imports.append(ArtifactImportItem(library=mod, symbol=mod, category="import"))
@@ -1413,6 +1539,8 @@ async def analyze_artifact_flow(
 
         seen_child_shas = set(ancestor_shas or set())
         seen_child_shas.add(sha256)
+        skipped_unpack_count = max(0, len(recovered_items) - 3)
+        hit_depth_limit = False
         for idx, (method, target, child_bytes, offset_hex, key, ent_b, ent_a) in enumerate(recovered_items[:3], start=1):
             csha = hashlib.sha256(child_bytes).hexdigest()
             # Prevent recursive self-unpack loops (e.g. WannaCry resource carving parent DLL!)
@@ -1420,6 +1548,8 @@ async def analyze_artifact_flow(
                 continue
             seen_child_shas.add(csha)
             child_name = f"{filename}.unpacked_{idx}"
+            if depth + 1 >= 2:
+                hit_depth_limit = True
             child_rec = await analyze_artifact_flow(
                 raw=child_bytes,
                 filename=child_name,
@@ -1460,6 +1590,12 @@ async def analyze_artifact_flow(
             _merge_child_flow_into_parent(rec, child_rec, child_meta)
 
         if rec.unpacked_children:
+            _apply_unpack_blind_spot_status(
+                rec,
+                method_label=", ".join(dict.fromkeys(c.method for c in rec.unpacked_children if not c.is_known_good_lib)) or "auto_unpack",
+                skipped_count=skipped_unpack_count,
+                hit_depth_limit=hit_depth_limit,
+            )
             rec.yara_draft = build_yara_draft(
                 filename=rec.filename,
                 sha256=rec.sha256,
@@ -1570,6 +1706,7 @@ async def reunpack_artifact_case(
 
     existing_shas = {c.sha256 for c in record.unpacked_children}
     existing_shas.add(record.sha256)  # Never save a self-copy child identical to the parent artifact
+    reunpack_skipped = max(0, len(recovered_items) - 4)
     for idx, (method, target, child_bytes, offset_hex, key, ent_b, ent_a) in enumerate(recovered_items[:4], start=len(record.unpacked_children) + 1):
         csha = hashlib.sha256(child_bytes).hexdigest()
         if csha in existing_shas:
@@ -1613,6 +1750,12 @@ async def reunpack_artifact_case(
         record.unpacked_children.append(child_meta)
         _merge_child_flow_into_parent(record, child_rec, child_meta)
 
+    if record.unpacked_children:
+        _apply_unpack_blind_spot_status(
+            record,
+            method_label=", ".join(dict.fromkeys(c.method for c in record.unpacked_children if not c.is_known_good_lib)) or "reunpack",
+            skipped_count=reunpack_skipped,
+        )
     return record
 
 
@@ -1827,16 +1970,22 @@ def compare_dynamic_trace(record: ArtifactFlowRecord, trace_text: str, trace_fil
     static_ips = sorted({ip.split(":", 1)[0] for ip in (record.embedded_ips or [])})
     static_files = sorted({os.path.basename(p.replace("\\", "/")).lower() for p in (record.suspicious_paths or []) if p})
 
-    matched_domains = [d for d in static_domains if d in low]
-    unseen_domains = [d for d in static_domains if d not in low]
+    def _token_present(tok: str) -> bool:
+        if not tok:
+            return False
+        pat = rf"(?<![A-Za-z0-9_.-]){re.escape(tok.lower())}(?![A-Za-z0-9_.-])"
+        return bool(re.search(pat, low))
+
+    matched_domains = [d for d in static_domains if _token_present(d)]
+    unseen_domains = [d for d in static_domains if d not in matched_domains]
     runtime_only_domains = [d for d in obs_domains if d not in static_domains and d not in ("microsoft.com", "windows.com")]
 
-    matched_ips = [ip for ip in static_ips if ip in low]
-    unseen_ips = [ip for ip in static_ips if ip not in low]
+    matched_ips = [ip for ip in static_ips if _token_present(ip)]
+    unseen_ips = [ip for ip in static_ips if ip not in matched_ips]
     runtime_only_ips = [ip for ip in obs_ips if ip.split(":", 1)[0] not in static_ips]
 
-    matched_files = [f for f in static_files if f in low]
-    unseen_files = [f for f in static_files if f not in low]
+    matched_files = [f for f in static_files if _token_present(f)]
+    unseen_files = [f for f in static_files if f not in matched_files]
 
     total_static = len(static_domains) + len(static_ips) + len(static_files)
     total_matched = len(matched_domains) + len(matched_ips) + len(matched_files)
@@ -2010,19 +2159,7 @@ async def run_vmp_emulation_on_case(
             )
             rec.unpacked_children.append(child_meta)
             _merge_child_flow_into_parent(rec, child_rec, child_meta)
-            if child_rec.embedded_urls or child_rec.embedded_ips or child_rec.decoded_layers:
-                rec.network_blind_spot = {
-                    "active": False,
-                    "severity": "none",
-                    "blind_spot_type": "resolved_by_unpack",
-                    "protector": str((rec.packer_report or {}).get("protector") or ""),
-                    "network_api_count": len(child_rec.imports),
-                    "sample_apis": [],
-                    "encoded_strings_count": 0,
-                    "decoded_strings_count": len(child_rec.decoded_layers),
-                    "reason": f"Static blind spot berhasil ditembus lewat {child_meta.method}; indikator/layer terdekripsi dipulihkan.",
-                    "recommendation": "",
-                }
+            _apply_unpack_blind_spot_status(rec, method_label=child_meta.method)
             # Refresh YARA rule with any newly recovered IOCs (verified on parent raw bytes)
             rec.yara_draft = build_yara_draft(
                 filename=rec.filename,

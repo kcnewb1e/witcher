@@ -543,6 +543,7 @@ export interface ArtifactFlowRecord {
     severity?: string;
     blind_spot_type?: string;
     protector?: string;
+    residual_reasons?: string[];
     network_api_count?: number;
     sample_apis?: string[];
     encoded_strings_count?: number;

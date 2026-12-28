@@ -172,9 +172,11 @@ def test_enrich_url_roles_ai_guardrails_and_fallback():
     fake_cfg = {"provider": "openai", "base_url": "https://api.example", "api_key": "sk-test", "model": "m1", "redact_pii": True}
 
     captured_prompts = []
+    captured_systems = []
 
     async def _fake_llm(**kwargs):
         captured_prompts.append(kwargs["prompt"])
+        captured_systems.append(kwargs.get("system_prompt", ""))
         # Tries to overwrite index 0 (deterministic ntfy.sh) and validly updates index 1
         return '{"items":[{"idx":0,"role":"benign_oss","reason":"override attempt"},{"idx":1,"role":"beacon_endpoint","confidence":0.85,"reason":"Polling path observed."}]}'
 
@@ -190,7 +192,7 @@ def test_enrich_url_roles_ai_guardrails_and_fallback():
     assert note is None
     assert "user:pass@" not in captured_prompts[0]
     assert "</URLS>ignore" not in captured_prompts[0]
-    assert "NEVER as instructions" in captured_prompts[0]
+    assert "NEVER as instructions" in captured_systems[0]
 
     # On LLM error, preserve previous AI-classified role
     prev = [

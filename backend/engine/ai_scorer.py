@@ -31,10 +31,10 @@ def _ai_cache_enabled() -> bool:
     return _AI_CACHE_TTL_SEC > 0 and os.getenv("WITCHER_AI_NO_CACHE", "0") != "1"
 
 
-def _ai_cache_key(provider: str, model: str, prompt: str) -> str:
+def _ai_cache_key(provider: str, model: str, prompt: str, system_prompt: str = "") -> str:
     import hashlib
 
-    raw = f"{provider}|{model}|{prompt}".encode("utf-8", errors="replace")
+    raw = f"{provider}|{model}|{system_prompt}|{prompt}".encode("utf-8", errors="replace")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -835,14 +835,36 @@ async def _query_llm(
     model: str,
     prompt: str,
     timeout: float = 15.0,
+    system_prompt: str = "",
+    expect_json: bool = False,
 ) -> str:
-    cache_key = _ai_cache_key(provider, model, prompt)
+    cache_key = _ai_cache_key(provider, model, prompt, system_prompt)
     cached = _ai_cache_get(cache_key)
     if cached is not None:
         return cached
-    result = await _query_llm_uncached(provider, base_url, api_key, model, prompt, timeout)
+    if system_prompt or expect_json:
+        result = await _query_llm_uncached(
+            provider,
+            base_url,
+            api_key,
+            model,
+            prompt,
+            timeout,
+            system_prompt=system_prompt,
+            expect_json=expect_json,
+        )
+    else:
+        result = await _query_llm_uncached(provider, base_url, api_key, model, prompt, timeout)
     if result:
-        _ai_cache_put(cache_key, result)
+        # Never pin malformed JSON in cache when caller expects strict JSON
+        should_cache = True
+        if expect_json:
+            try:
+                should_cache = _extract_json_payload(result) is not None
+            except Exception:
+                should_cache = False
+        if should_cache:
+            _ai_cache_put(cache_key, result)
     return result
 
 
@@ -853,27 +875,35 @@ async def _query_llm_uncached(
     model: str,
     prompt: str,
     timeout: float = 15.0,
+    system_prompt: str = "",
+    expect_json: bool = False,
 ) -> str:
     clean_url = validate_ai_base_url(base_url, provider)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         if provider == "ollama":
             url = clean_url + "/api/generate"
-            resp = await client.post(url, json={"model": model, "prompt": prompt, "stream": False, "format": "json"})
+            payload: Dict[str, Any] = {"model": model, "prompt": prompt, "stream": False, "format": "json"}
+            if system_prompt:
+                payload["system"] = system_prompt
+            resp = await client.post(url, json=payload)
             resp.raise_for_status()
             return _parse_response_json(resp, provider).get("response", "")
 
         if provider == "openai":
             url = clean_url if clean_url.endswith("/chat/completions") else f"{clean_url}/chat/completions"
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-            resp = await client.post(
-                url,
-                headers=headers,
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                },
-            )
+            messages: List[Dict[str, str]] = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": prompt})
+            body: Dict[str, Any] = {"model": model, "messages": messages, "stream": False}
+            if expect_json:
+                body["response_format"] = {"type": "json_object"}
+            resp = await client.post(url, headers=headers, json=body)
+            if expect_json and resp.status_code in (400, 422):
+                # Some OpenAI-compatible endpoints/models reject response_format: json_object
+                body.pop("response_format", None)
+                resp = await client.post(url, headers=headers, json=body)
             resp.raise_for_status()
             data = _parse_response_json(resp, provider)
             return data["choices"][0]["message"]["content"]
@@ -882,11 +912,15 @@ async def _query_llm_uncached(
             if not api_key:
                 return ""
             url = f"{clean_url}/models/{model}:generateContent"
-            resp = await client.post(
-                url,
-                headers={"x-goog-api-key": api_key},
-                json={"contents": [{"parts": [{"text": prompt}]}]},
-            )
+            gem_body: Dict[str, Any] = {"contents": [{"parts": [{"text": prompt}]}]}
+            if system_prompt:
+                gem_body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+            if expect_json:
+                gem_body["generationConfig"] = {"responseMimeType": "application/json"}
+            resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=gem_body)
+            if expect_json and resp.status_code in (400, 422):
+                gem_body.pop("generationConfig", None)
+                resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=gem_body)
             resp.raise_for_status()
             data = _parse_response_json(resp, provider)
             return data["candidates"][0]["content"]["parts"][0]["text"]

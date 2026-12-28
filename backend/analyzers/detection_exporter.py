@@ -16,11 +16,13 @@ from urllib.parse import urlparse
 
 import yaml
 
+from backend.analyzers.ioc_classifier import is_noise_xml_url
 from backend.engine.artifact_models import ArtifactFlowRecord
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _FQDN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 _MITRE_RE = re.compile(r"^[Tt]\d{4}(?:\.\d{3})?$")
+_NOISE_MARKER_HOSTS = {"upx.sf.net", "localhost", "w3.org", "www.w3.org", "schemas.xmlsoap.org", "schemas.microsoft.com"}
 
 
 def _clean_text(val: str, max_len: int = 160) -> str:
@@ -37,16 +39,20 @@ def _escape_stix_str(val: str) -> str:
     return _CTRL_RE.sub("", (val or "").strip()).replace("\\", "\\\\").replace("'", "\\'")
 
 
-def _extract_hosts(rec: ArtifactFlowRecord) -> List[str]:
+def _extract_hosts(rec: ArtifactFlowRecord, include_noise: bool = False) -> List[str]:
     hosts: List[str] = []
     seen = set()
     for raw_u in rec.embedded_urls or []:
         u = _CTRL_RE.sub("", (raw_u or "").strip())
         if not u:
             continue
+        if not include_noise and is_noise_xml_url(u):
+            continue
         parsed = urlparse(u if "://" in u else f"http://{u}")
         host = (parsed.hostname or "").lower().strip(".")
-        if not host or host in ("upx.sf.net", "localhost") or host in seen:
+        if not host or host in seen:
+            continue
+        if not include_noise and (host in _NOISE_MARKER_HOSTS or host.endswith(".w3.org")):
             continue
         if not _FQDN_RE.match(host):
             continue
@@ -83,7 +89,7 @@ def _clean_ips(rec: ArtifactFlowRecord) -> List[Tuple[str, str]]:
     return out
 
 
-def build_suricata_rules(rec: ArtifactFlowRecord) -> str:
+def build_suricata_rules(rec: ArtifactFlowRecord, include_noise: bool = False) -> str:
     """Generate Suricata 6/7-compliant rules using only standard classification.config classtypes."""
     sid_base = 9100000 + (int(rec.sha256[:4], 16) % 80000) * 10
     safe_case = _escape_suricata(rec.case_id)
@@ -94,7 +100,7 @@ def build_suricata_rules(rec: ArtifactFlowRecord) -> str:
         f"# SHA256: {safe_sha}",
     ]
     idx = 0
-    for host in _extract_hosts(rec)[:15]:
+    for host in _extract_hosts(rec, include_noise=include_noise)[:15]:
         idx += 1
         lines.append(
             f'alert tls any any -> any any (msg:"WITCHER {safe_case} TLS SNI {host}"; '
@@ -104,7 +110,7 @@ def build_suricata_rules(rec: ArtifactFlowRecord) -> str:
         idx += 1
         lines.append(
             f'alert http any any -> any any (msg:"WITCHER {safe_case} HTTP Host {host}"; '
-            f'flow:to_server,established; http.host; content:"{host}"; nocase; '
+            f'flow:to_server,established; http.host; content:"{host}"; nocase; bsize:{len(host)}; '
             f'classtype:trojan-activity; sid:{sid_base + idx}; rev:1;)'
         )
     for ip, port in _clean_ips(rec)[:15]:
@@ -136,10 +142,10 @@ def build_suricata_rules(rec: ArtifactFlowRecord) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_sigma_rule(rec: ArtifactFlowRecord) -> str:
+def build_sigma_rule(rec: ArtifactFlowRecord, include_noise: bool = False) -> str:
     """Generate strict Sigma 2.x multi-document YAML safely via yaml.safe_dump()."""
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    hosts = _extract_hosts(rec)[:10]
+    hosts = _extract_hosts(rec, include_noise=include_noise)[:10]
     ips = _clean_ips(rec)[:10]
     caps = {c.indicator for c in (rec.capabilities or [])}
     cmd_terms: List[str] = []
@@ -211,7 +217,7 @@ def build_sigma_rule(rec: ArtifactFlowRecord) -> str:
     return "\n---\n".join(yaml.safe_dump(doc, sort_keys=False, allow_unicode=False).strip() for doc in docs) + "\n"
 
 
-def build_stix_bundle(rec: ArtifactFlowRecord) -> str:
+def build_stix_bundle(rec: ArtifactFlowRecord, include_noise: bool = False) -> str:
     """Generate a strict STIX 2.1 JSON bundle with escaped literals and valid indicates relationships."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     safe_sha = re.sub(r"[^0-9a-fA-F]", "", rec.sha256 or "")[:64]
@@ -253,7 +259,7 @@ def build_stix_bundle(rec: ArtifactFlowRecord) -> str:
             "target_ref": malware_id,
         },
     ]
-    for host in _extract_hosts(rec)[:15]:
+    for host in _extract_hosts(rec, include_noise=include_noise)[:15]:
         esc_h = _escape_stix_str(host)
         ind_id = f"indicator--{uuid.uuid5(uuid.NAMESPACE_URL, f'witcher:dom:{rec.case_id}:{host}')}"
         objects.append({
@@ -318,11 +324,11 @@ def build_stix_bundle(rec: ArtifactFlowRecord) -> str:
     return json.dumps(bundle, indent=2)
 
 
-def export_detections(rec: ArtifactFlowRecord, fmt: str) -> Tuple[str, str, str]:
+def export_detections(rec: ArtifactFlowRecord, fmt: str, include_noise: bool = False) -> Tuple[str, str, str]:
     """Return (content, media_type, extension) for suricata, sigma, or stix."""
     f = (fmt or "suricata").lower().strip()
     if f == "sigma":
-        return build_sigma_rule(rec), "text/yaml; charset=utf-8", "yml"
+        return build_sigma_rule(rec, include_noise=include_noise), "text/yaml; charset=utf-8", "yml"
     if f == "stix":
-        return build_stix_bundle(rec), "application/json; charset=utf-8", "stix.json"
-    return build_suricata_rules(rec), "text/plain; charset=utf-8", "rules"
+        return build_stix_bundle(rec, include_noise=include_noise), "application/json; charset=utf-8", "stix.json"
+    return build_suricata_rules(rec, include_noise=include_noise), "text/plain; charset=utf-8", "rules"
