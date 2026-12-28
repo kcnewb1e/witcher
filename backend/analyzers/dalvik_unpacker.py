@@ -260,8 +260,13 @@ def run_dalvik_asset_unpack(
 ) -> List[Dict[str, Any]]:
     """Run dexdump-guided Dalvik byte-transform interpreter on small stub DEX files."""
     dd = find_dexdump()
-    if not dd or not dex_entries:
+    if not dex_entries:
         return []
+    if not dd:
+        from backend.analyzers.sandbox_tools import sandbox_base_url
+
+        if not sandbox_base_url():
+            return []
     small_dex = [d for d in sorted(dex_entries, key=lambda x: x.file_size) if 0 < d.file_size <= 2 * 1024 * 1024][:2]
     if not small_dex:
         return []
@@ -277,10 +282,16 @@ def run_dalvik_asset_unpack(
     try:
         with tempfile.TemporaryDirectory(prefix="witcher_ddi_") as tmpdir:
             for d_info in small_dex:
-                d_path = pathlib.Path(tmpdir) / pathlib.PurePosixPath(d_info.filename).name
-                d_path.write_bytes(zf.read(d_info.filename))
-                proc = subprocess.run([dd, "-d", str(d_path)], capture_output=True, timeout=18)
-                out_txt = proc.stdout.decode("utf-8", errors="ignore")
+                dex_bytes = zf.read(d_info.filename)
+                if dd:
+                    d_path = pathlib.Path(tmpdir) / pathlib.PurePosixPath(d_info.filename).name
+                    d_path.write_bytes(dex_bytes)
+                    proc = subprocess.run([dd, "-d", str(d_path)], capture_output=True, timeout=18)
+                    out_txt = proc.stdout.decode("utf-8", errors="ignore")
+                else:
+                    from backend.analyzers.sandbox_tools import sandbox_dexdump
+
+                    out_txt = sandbox_dexdump(dex_bytes) or ""
                 if not out_txt:
                     continue
                 for recipe in parse_dalvik_asset_recipes(out_txt):

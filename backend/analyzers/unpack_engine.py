@@ -346,7 +346,32 @@ def run_auto_unpack(
                     except OSError:
                         pass
     elif upx_hint:
-        attempts.append(ArtifactUnpackAttempt(strategy="upx_decompress", target="full", status="skipped", entropy_before=overall_ent, detail="UPX binary not installed on host (enable re-sandbox container)"))
+        from backend.analyzers.sandbox_tools import sandbox_base_url, sandbox_upx_decompress
+
+        if sandbox_base_url():
+            unp, status_msg = sandbox_upx_decompress(raw, max_out=MAX_UPX_OUT)
+            if unp:
+                _record_success("upx_decompress", "full", unp, "0x0", "", overall_ent, suggested_by="re-sandbox")
+            else:
+                attempts.append(
+                    ArtifactUnpackAttempt(
+                        strategy="upx_decompress",
+                        target="full",
+                        status="no_payload" if "http_422" in status_msg else "skipped",
+                        entropy_before=overall_ent,
+                        detail=f"re-sandbox UPX decompress unavailable/failed: {status_msg[:120]}",
+                    )
+                )
+        else:
+            attempts.append(
+                ArtifactUnpackAttempt(
+                    strategy="upx_decompress",
+                    target="full",
+                    status="skipped",
+                    entropy_before=overall_ent,
+                    detail="UPX binary not installed on host (enable re-sandbox container)",
+                )
+            )
 
     # 2. PE Overlay extraction
     if overlay_size >= 64 and overlay_off > 0:

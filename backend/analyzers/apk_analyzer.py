@@ -293,20 +293,25 @@ def _extract_dexdump_fallback_intel(zf: zipfile.ZipFile, dex_entries: List[zipfi
     import tempfile
 
     dd = _find_dexdump()
-    if not dd:
-        return None
     small_dex = [d for d in sorted(dex_entries, key=lambda x: x.file_size) if 0 < d.file_size <= 2 * 1024 * 1024][:1]
     if not small_dex:
         return None
 
     try:
-        with tempfile.TemporaryDirectory(prefix="witcher_dd_") as tmpdir:
-            dex_path = pathlib.Path(tmpdir) / pathlib.PurePosixPath(small_dex[0].filename).name
-            dex_path.write_bytes(zf.read(small_dex[0].filename))
-            proc = subprocess.run([dd, "-d", str(dex_path)], capture_output=True, timeout=15)
-            out = proc.stdout.decode("utf-8", errors="ignore")
-            if not out:
-                return None
+        dex_bytes = zf.read(small_dex[0].filename)
+        if dd:
+            with tempfile.TemporaryDirectory(prefix="witcher_dd_") as tmpdir:
+                dex_path = pathlib.Path(tmpdir) / pathlib.PurePosixPath(small_dex[0].filename).name
+                dex_path.write_bytes(dex_bytes)
+                proc = subprocess.run([dd, "-d", str(dex_path)], capture_output=True, timeout=15)
+                out = proc.stdout.decode("utf-8", errors="ignore")
+        else:
+            from backend.analyzers.sandbox_tools import sandbox_dexdump
+
+            out = sandbox_dexdump(dex_bytes) or ""
+        if not out:
+            return None
+        if True:
 
             short_strings: List[str] = []
             ops: List[str] = []
@@ -363,11 +368,15 @@ def _extract_jadx_stub_intel(zf: zipfile.ZipFile, dex_entries: List[zipfile.ZipI
     import shutil
     import tempfile
 
-    if not shutil.which("jadx"):
-        return None
+    has_local_jadx = bool(shutil.which("jadx"))
     small_dex = [d for d in sorted(dex_entries, key=lambda x: x.file_size) if 0 < d.file_size <= 2 * 1024 * 1024][:2]
     if not small_dex:
         return None
+    if not has_local_jadx:
+        from backend.analyzers.sandbox_tools import sandbox_base_url
+
+        if not sandbox_base_url():
+            return _extract_dexdump_fallback_intel(zf, dex_entries)
 
     sig_patterns: Tuple[Tuple[str, str], ...] = (
         (r"getAssets\(\)\.open|assetManagerOpen", "Asset stream reader"),
@@ -393,14 +402,30 @@ def _extract_jadx_stub_intel(zf: zipfile.ZipFile, dex_entries: List[zipfile.ZipI
                 out_p.write_bytes(zf.read(d.filename))
                 dex_paths.append(str(out_p))
             src_dir = tmp_path / "src"
-            subprocess.run(
-                ["jadx", "--no-res", "-d", str(src_dir), *dex_paths],
-                capture_output=True,
-                timeout=20,
-            )
+            if has_local_jadx:
+                subprocess.run(
+                    ["jadx", "--no-res", "-d", str(src_dir), *dex_paths],
+                    capture_output=True,
+                    timeout=20,
+                )
+            else:
+                from backend.analyzers.sandbox_tools import sandbox_jadx
+
+                sources_root = src_dir / "sources"
+                for d_path in dex_paths:
+                    remote_files = sandbox_jadx(pathlib.Path(d_path).read_bytes())
+                    if not remote_files:
+                        continue
+                    for rf in remote_files:
+                        rel_p = pathlib.PurePosixPath(rf["path"])
+                        if rel_p.is_absolute() or ".." in rel_p.parts:
+                            continue
+                        target_p = sources_root.joinpath(*rel_p.parts)
+                        target_p.parent.mkdir(parents=True, exist_ok=True)
+                        target_p.write_text(rf["content"], encoding="utf-8", errors="ignore")
             java_files = sorted((src_dir / "sources").rglob("*.java")) if (src_dir / "sources").exists() else []
             if not java_files:
-                return None
+                return _extract_dexdump_fallback_intel(zf, dex_entries)
 
             best_score = -1
             best_file = ""

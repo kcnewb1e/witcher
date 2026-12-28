@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Python-3.11-38bdf8?style=for-the-badge&logo=python&logoColor=white&labelColor=0b0f17" alt="Python 3.11" />
   <img src="https://img.shields.io/badge/React-18-38bdf8?style=for-the-badge&logo=react&logoColor=white&labelColor=0b0f17" alt="React 18" />
   <img src="https://img.shields.io/badge/Docker-Ready-10b981?style=for-the-badge&logo=docker&logoColor=white&labelColor=0b0f17" alt="Docker Ready" />
-  <img src="https://img.shields.io/badge/Tests-140_Passed-10b981?style=for-the-badge&labelColor=0b0f17" alt="Tests 140 Passed" />
+  <img src="https://img.shields.io/badge/Tests-146_Passed-10b981?style=for-the-badge&labelColor=0b0f17" alt="Tests 146 Passed" />
   <img src="https://img.shields.io/badge/Exports-YARA_|_Sigma_|_Suricata_|_STIX-f59e0b?style=for-the-badge&labelColor=0b0f17" alt="Exports YARA Sigma Suricata STIX" />
   <img src="https://img.shields.io/badge/Execution-Zero_Run-ef4444?style=for-the-badge&labelColor=0b0f17" alt="Zero Execution" />
 </p>
@@ -48,7 +48,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Open `http://localhost:3000`. The API listens on `http://localhost:8000` and binds to `127.0.0.1` by default.
+Open `http://localhost:3000`. The API listens on `http://localhost:8000` and binds to `127.0.0.1` by default. Docker Compose automatically starts `re-sandbox` (air-gapped internal network, read-only rootfs) with `radare2`, `upx`, `dexdump`, `jadx`, `file`, and `binutils` pre-installed, while the API image includes `pango`/`cairo`/`gdk-pixbuf` and `openssl`.
 
 Stop everything:
 
